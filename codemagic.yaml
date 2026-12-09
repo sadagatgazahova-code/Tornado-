@@ -1,0 +1,33 @@
+workflows:
+  ios-unsigned-ipa:
+    name: MagFlow iOS Unsigned IPA
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen & generate project
+        script: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          cd ios-app/MagFlow
+          xcodegen generate
+      - name: Build unsigned MagFlow.ipa
+        script: |
+          cd ios-app/MagFlow
+          xcodebuild \
+            -project MagFlow.xcodeproj \
+            -scheme MagFlow \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          mkdir -p dist/Payload
+          cp -r build/Build/Products/Release-iphoneos/MagFlow.app dist/Payload/
+          cd dist
+          zip -r -q MagFlow-unsigned.ipa Payload
+    artifacts:
+      - ios-app/MagFlow/dist/MagFlow-unsigned.ipa

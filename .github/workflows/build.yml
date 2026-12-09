@@ -4,15 +4,22 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+    inputs:
+      macos_runner:
+        description: "Active macOS runner image"
+        required: false
+        default: "macos-latest"
+        type: choice
+        options:
+          - macos-latest
+          - macos-26
+          - macos-15
 
 jobs:
   build-rust-server:
     name: Rust BitTorrent Server (Linux x86_64)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: rust-torrent-server
@@ -37,13 +44,17 @@ jobs:
 
   build-ios-ipa:
     name: iOS App (MagFlow Unsigned IPA)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
+    timeout-minutes: 30
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -60,14 +71,14 @@ jobs:
             -scheme MagFlow \
             -configuration Release \
             -sdk iphoneos \
+            -destination "generic/platform=iOS" \
             -derivedDataPath build \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
 
-      - name: Package MagFlow.ipa
+      - name: Package MagFlow-unsigned.ipa
         working-directory: ios-app/MagFlow
         run: |
           mkdir -p dist/Payload
