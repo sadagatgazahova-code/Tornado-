@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct TorrentDetailView: View {
     @Environment(TorrentStore.self) private var store

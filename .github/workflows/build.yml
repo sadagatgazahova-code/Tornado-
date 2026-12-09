@@ -5,6 +5,10 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-rust-server:
     name: Rust BitTorrent Server (Linux x86_64)
@@ -33,7 +37,10 @@ jobs:
 
   build-ios-ipa:
     name: iOS App (MagFlow Unsigned IPA)
-    runs-on: macos-15
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
