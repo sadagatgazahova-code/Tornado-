@@ -1,0 +1,33 @@
+format_version: "13"
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+
+workflows:
+  build_ios_ipa:
+    steps:
+      - git-clone@8: {}
+      - script@1:
+          title: Build MagFlow-unsigned.ipa
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                which xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+                cd ios-app/MagFlow
+                xcodegen generate
+                xcodebuild \
+                  -project MagFlow.xcodeproj \
+                  -scheme MagFlow \
+                  -configuration Release \
+                  -sdk iphoneos \
+                  -destination "generic/platform=iOS" \
+                  -derivedDataPath build \
+                  CODE_SIGN_IDENTITY="" \
+                  CODE_SIGNING_REQUIRED=NO \
+                  CODE_SIGNING_ALLOWED=NO \
+                  build
+                mkdir -p dist/Payload
+                cp -r build/Build/Products/Release-iphoneos/MagFlow.app dist/Payload/
+                cd dist
+                zip -r -q "$BITRISE_DEPLOY_DIR/MagFlow-unsigned.ipa" Payload
+                ls -lh "$BITRISE_DEPLOY_DIR/MagFlow-unsigned.ipa"
+      - deploy-to-bitrise-io@2: {}

@@ -1,0 +1,55 @@
+version: 2.1
+
+jobs:
+  build-rust-server:
+    docker:
+      - image: cimg/rust:1.83
+    steps:
+      - checkout
+      - run:
+          name: Test & build Rust BitTorrent server
+          working_directory: rust-torrent-server
+          command: |
+            cargo test -- --nocapture
+            cargo build --release
+      - store_artifacts:
+          path: rust-torrent-server/target/release/magflow-server
+          destination: magflow-server-linux-x86_64
+
+  build-ios-ipa:
+    macos:
+      xcode: "26.2.0"
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - run:
+          name: Install XcodeGen and build MagFlow-unsigned.ipa
+          command: |
+            which xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+            cd ios-app/MagFlow
+            xcodegen generate
+            xcodebuild \
+              -project MagFlow.xcodeproj \
+              -scheme MagFlow \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath build \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+            mkdir -p dist/Payload
+            cp -r build/Build/Products/Release-iphoneos/MagFlow.app dist/Payload/
+            cd dist
+            zip -r -q MagFlow-unsigned.ipa Payload
+            ls -lh MagFlow-unsigned.ipa
+      - store_artifacts:
+          path: ios-app/MagFlow/dist/MagFlow-unsigned.ipa
+          destination: MagFlow-unsigned.ipa
+
+workflows:
+  build-magflow:
+    jobs:
+      - build-rust-server
+      - build-ios-ipa
