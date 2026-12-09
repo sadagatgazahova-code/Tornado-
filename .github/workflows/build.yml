@@ -1,0 +1,76 @@
+name: Build MagFlow (Rust Server + iOS IPA)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-rust-server:
+    name: Rust BitTorrent Server (Linux x86_64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-torrent-server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run protocol & integration tests
+        run: cargo test -- --nocapture
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Upload Rust server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: magflow-server-linux-x86_64
+          path: rust-torrent-server/target/release/magflow-server
+
+  build-ios-ipa:
+    name: iOS App (MagFlow Unsigned IPA)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-app/MagFlow
+        run: xcodegen generate
+
+      - name: Build MagFlow.app (Release, iOS Device, Unsigned)
+        working-directory: ios-app/MagFlow
+        run: |
+          xcodebuild \
+            -project MagFlow.xcodeproj \
+            -scheme MagFlow \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package MagFlow.ipa
+        working-directory: ios-app/MagFlow
+        run: |
+          mkdir -p dist/Payload
+          cp -r build/Build/Products/Release-iphoneos/MagFlow.app dist/Payload/
+          cd dist
+          zip -r -q MagFlow-unsigned.ipa Payload
+          ls -lh MagFlow-unsigned.ipa
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MagFlow-iOS-IPA
+          path: ios-app/MagFlow/dist/MagFlow-unsigned.ipa

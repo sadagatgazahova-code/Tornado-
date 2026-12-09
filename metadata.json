@@ -1,0 +1,6 @@
+{
+  "name": "MagFlow — Rust BitTorrent/Magnet Server & iOS Client",
+  "description": "Full Rust implementation of BitTorrent & Magnet protocols (BEP 3, 5, 6, 9, 10, 11, 15, 23) with high-speed HTTP Range transfer server and native iOS SwiftUI client saving directly to iPhone shared Files.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

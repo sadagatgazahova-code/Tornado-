@@ -1,0 +1,17 @@
+services:
+  magflow-server:
+    build: ./rust-torrent-server
+    container_name: magflow-server
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+      - "6881:6881/tcp"
+      - "6881:6881/udp"
+    environment:
+      - MAGFLOW_BIND=0.0.0.0:8080
+      - MAGFLOW_DOWNLOAD_DIR=/downloads
+      - MAGFLOW_BT_PORT=6881
+      - MAGFLOW_TOKEN=${MAGFLOW_TOKEN:-change-me-strong-token}
+      - RUST_LOG=info
+    volumes:
+      - ./downloads:/downloads
