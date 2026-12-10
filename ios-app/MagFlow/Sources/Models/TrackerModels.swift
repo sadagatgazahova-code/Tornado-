@@ -222,7 +222,7 @@ enum TrackerPresets {
                 id: "preset-rutracker-jacred",
                 name: "RuTracker",
                 kind: .jacred,
-                url: "https://jacred.xyz",
+                url: "https://jr.maxvol.pro",
                 searchPath: "/api/v1.0/torrents?search={query}&tracker=rutracker",
                 trackerFilter: "rutracker",
                 badge: "RU"
@@ -231,7 +231,7 @@ enum TrackerPresets {
                 id: "preset-rutor-jacred",
                 name: "Rutor",
                 kind: .jacred,
-                url: "https://jacred.xyz",
+                url: "https://jr.maxvol.pro",
                 searchPath: "/api/v1.0/torrents?search={query}&tracker=rutor",
                 trackerFilter: "rutor",
                 badge: "RU"
@@ -240,7 +240,7 @@ enum TrackerPresets {
                 id: "preset-nnmclub-jacred",
                 name: "NNM-Club",
                 kind: .jacred,
-                url: "https://jacred.xyz",
+                url: "https://jr.maxvol.pro",
                 searchPath: "/api/v1.0/torrents?search={query}&tracker=nnmclub",
                 trackerFilter: "nnmclub",
                 badge: "RU"
@@ -249,37 +249,68 @@ enum TrackerPresets {
                 id: "preset-kinozal-jacred",
                 name: "Kinozal",
                 kind: .jacred,
-                url: "https://jacred.xyz",
+                url: "https://jr.maxvol.pro",
                 searchPath: "/api/v1.0/torrents?search={query}&tracker=kinozal",
                 trackerFilter: "kinozal",
                 badge: "RU"
             ),
             TrackerSource(
-                id: "preset-yts-api",
-                name: "YTS Movies",
-                kind: .yts,
-                url: "https://yts.mx",
-                searchPath: "/api/v2/list_movies.json?query_term={query}&sort_by=seeds&limit=25",
-                badge: "4K/EN"
+                id: "preset-apibay-en",
+                name: "PirateBay",
+                kind: .jsonApi,
+                url: "https://apibay.org",
+                searchPath: "/q.php?q={query}",
+                badge: "4K/EN",
+                titleField: "name",
+                magnetField: "magnet",
+                sizeField: "size",
+                seedersField: "seeders",
+                leechersField: "leechers"
             )
         ]
+    }
+
+    static func migrateLegacySources(_ saved: [TrackerSource]) -> [TrackerSource] {
+        saved.map { src in
+            if src.url.localizedCaseInsensitiveContains("jacred.xyz") {
+                var updated = src
+                updated.url = "https://jr.maxvol.pro"
+                return updated
+            }
+            if src.id == "preset-yts-api" && src.url.localizedCaseInsensitiveContains("yts.mx") {
+                return TrackerSource(
+                    id: "preset-apibay-en",
+                    name: "PirateBay",
+                    kind: .jsonApi,
+                    url: "https://apibay.org",
+                    searchPath: "/q.php?q={query}",
+                    enabled: src.enabled,
+                    badge: "4K/EN",
+                    titleField: "name",
+                    magnetField: "magnet",
+                    sizeField: "size",
+                    seedersField: "seeders",
+                    leechersField: "leechers"
+                )
+            }
+            return src
+        }
     }
 
     static let templates: [TrackerTemplate] = [
         TrackerTemplate(
             id: "jacred-bundle",
-            title: "RuTracker + Rutor + NNM (JacRed)",
+            title: "RuTracker + Rutor + NNM",
             json: """
             {
-              "host": "https://jacred.xyz",
-              "apikey": "",
+              "host": "https://jr.maxvol.pro",
               "trackers": ["rutracker", "rutor", "nnmclub", "kinozal", "megapeer", "bitru"]
             }
             """
         ),
         TrackerTemplate(
             id: "jackett-torznab",
-            title: "Jackett / Prowlarr (Torznab)",
+            title: "Jackett / Prowlarr",
             json: """
             {
               "name": "Jackett — RuTracker",
@@ -305,7 +336,7 @@ enum TrackerPresets {
         ),
         TrackerTemplate(
             id: "rutracker-cookie",
-            title: "Прямой RuTracker (Cookie)",
+            title: "RuTracker (Cookie)",
             json: """
             {
               "name": "RuTracker Cookie",
@@ -324,11 +355,9 @@ enum TrackerPresets {
             {
               "name": "Мой JSON трекер",
               "type": "json_api",
-              "url": "https://example.com",
-              "searchPath": "/api/search?q={query}",
-              "resultsPath": "results",
-              "titleField": "title",
-              "magnetField": "magnet",
+              "url": "https://apibay.org",
+              "searchPath": "/q.php?q={query}",
+              "titleField": "name",
               "sizeField": "size",
               "seedersField": "seeders",
               "leechersField": "leechers",
@@ -448,7 +477,14 @@ enum TrackerJsonParser {
         default: niceName = slug.prefix(1).uppercased() + slug.dropFirst()
         }
 
-        let kind = detectKind(explicit: explicitType, url: cleanHost, searchPath: "")
+        let kind: TrackerKind
+        if let explicitType {
+            kind = detectKind(explicit: explicitType, url: cleanHost, searchPath: "")
+        } else if cleanHost.lowercased().contains("torznab") || cleanHost.lowercased().contains("/indexers/") {
+            kind = .torznab
+        } else {
+            kind = .jacred
+        }
         let searchPath: String
         if kind == .torznab {
             searchPath = "/api/v2.0/indexers/\(lower)/results/torznab/api?t=search&q={query}&apikey={apikey}"

@@ -1,6 +1,8 @@
 import SwiftUI
 import UIKit
 
+private let sampleMovieQueries = ["Интерстеллар", "Дюна", "Матрица", "Оппенгеймер"]
+
 struct TrackerSearchView: View {
     @Environment(TorrentStore.self) private var store
 
@@ -9,9 +11,18 @@ struct TrackerSearchView: View {
     @State private var sortMode = "Сиды"
     @State private var showJsonImportSheet = false
     @State private var showSourcesSheet = false
+    @State private var showErrorsAlert = false
 
     private var enabledCount: Int {
         store.trackerSources.filter(\.enabled).count
+    }
+
+    private var failedStatuses: [TrackerSourceStatus] {
+        store.searchSourceStatuses.filter { $0.error != nil }
+    }
+
+    private var okStatuses: [TrackerSourceStatus] {
+        store.searchSourceStatuses.filter { $0.error == nil && $0.count > 0 }
     }
 
     private var filteredResults: [TrackerSearchResult] {
@@ -37,19 +48,24 @@ struct TrackerSearchView: View {
         }
     }
 
+    private func triggerSearch(_ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        query = clean
+        Task { await store.searchTrackers(query: clean) }
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                // Search Bar & Filters
+                // Search Bar & Single-Row Quality + Sort Controls
                 Section {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
                         TextField("Фильм, сериал или аниме...", text: $query)
                             .submitLabel(.search)
-                            .onSubmit {
-                                Task { await store.searchTrackers(query: query) }
-                            }
+                            .onSubmit { triggerSearch(query) }
                         if !query.isEmpty {
                             Button {
                                 query = ""
@@ -60,75 +76,88 @@ struct TrackerSearchView: View {
                             .buttonStyle(.plain)
                         }
                         Button {
-                            Task { await store.searchTrackers(query: query) }
+                            triggerSearch(query)
                         } label: {
                             Text("Найти")
                                 .font(.caption.weight(.bold))
+                                .lineLimit(1)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isSearchingTrackers)
                     }
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(["Все", "4K", "1080p", "HDR"], id: \.self) { tag in
-                                Button {
-                                    qualityFilter = tag
-                                } label: {
-                                    Text(tag)
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            qualityFilter == tag ? Color.blue : Color.secondary.opacity(0.14),
-                                            in: Capsule()
-                                        )
-                                        .foregroundStyle(qualityFilter == tag ? .white : .primary)
+                    HStack(spacing: 8) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(["Все", "4K", "1080p", "HDR"], id: \.self) { tag in
+                                    Button {
+                                        qualityFilter = tag
+                                    } label: {
+                                        Text(tag)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                qualityFilter == tag ? Color.blue : Color.secondary.opacity(0.14),
+                                                in: RoundedRectangle(cornerRadius: 9)
+                                            )
+                                            .foregroundStyle(qualityFilter == tag ? .white : .primary)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
+                        }
 
-                            Divider().frame(height: 18)
-
+                        Menu {
                             ForEach(["Сиды", "Размер ↓", "Размер ↑"], id: \.self) { mode in
                                 Button {
                                     sortMode = mode
                                 } label: {
-                                    Text(mode)
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            sortMode == mode ? Color.indigo : Color.secondary.opacity(0.14),
-                                            in: Capsule()
-                                        )
-                                        .foregroundStyle(sortMode == mode ? .white : .primary)
+                                    if sortMode == mode {
+                                        Label(mode, systemImage: "checkmark")
+                                    } else {
+                                        Text(mode)
+                                    }
                                 }
-                                .buttonStyle(.plain)
                             }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(sortMode)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 9))
+                            .foregroundStyle(.primary)
                         }
-                        .padding(.vertical, 2)
                     }
+                    .padding(.vertical, 2)
                 }
 
-                // Per-Tracker Statuses
-                if !store.searchSourceStatuses.isEmpty {
+                // Quiet Compact Summary (no red error pill wall)
+                if !store.searchSourceStatuses.isEmpty && !store.isSearchingTrackers {
                     Section {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(store.searchSourceStatuses) { st in
-                                    let isErr = st.error != nil
-                                    Text(isErr ? "\(st.sourceName): ошибка" : "\(st.sourceName): \(st.count)")
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(
-                                            isErr ? Color.red.opacity(0.15) : Color.blue.opacity(0.12),
-                                            in: Capsule()
-                                        )
-                                        .foregroundStyle(isErr ? .red : .blue)
+                        HStack(spacing: 8) {
+                            let names = okStatuses.map(\.sourceName).joined(separator: ", ")
+                            Text(names.isEmpty ? "Найдено \(filteredResults.count)" : "Найдено \(filteredResults.count) • \(names)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            if !failedStatuses.isEmpty {
+                                Button {
+                                    showErrorsAlert = true
+                                } label: {
+                                    Label("\(failedStatuses.count) недост.", systemImage: "info.circle")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.orange)
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -168,22 +197,45 @@ struct TrackerSearchView: View {
                     }
                 } else if filteredResults.isEmpty {
                     Section {
-                        VStack(spacing: 12) {
+                        VStack(spacing: 14) {
                             Image(systemName: "film.stack")
-                                .font(.system(size: 38))
+                                .font(.system(size: 36))
                                 .foregroundStyle(.blue)
-                            Text(store.lastSearchQuery.isEmpty ? "RuTracker, Rutor, NNM-Club и свои JSON" : "Ничего не найдено")
+
+                            Text(store.lastSearchQuery.isEmpty ? "Поиск кино по трекерам" : "Ничего не найдено по «\(store.lastSearchQuery)»")
                                 .font(.headline)
                                 .multilineTextAlignment(.center)
-                            Text("Введи название фильма или вставь готовый JSON трекеров (JacRed, Jackett, Prowlarr, RuTracker/Rutor) — и сразу смотри кино без скачивания на сервер.")
+
+                            Text("RuTracker, Rutor, NNM-Club, Kinozal и свои JSON — запускайте видео сразу в плеере без скачивания на сервер.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
+
+                            // 2x2 Quick Sample Searches
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                                ForEach(sampleMovieQueries, id: \.self) { sample in
+                                    Button {
+                                        triggerSearch(sample)
+                                    } label: {
+                                        Label(sample, systemImage: "magnifyingglass")
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 7)
+                                            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
                             HStack(spacing: 10) {
                                 Button {
                                     showJsonImportSheet = true
                                 } label: {
                                     Label("Вставить JSON", systemImage: "curlybraces")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.borderedProminent)
 
@@ -191,12 +243,15 @@ struct TrackerSearchView: View {
                                     showSourcesSheet = true
                                 } label: {
                                     Text("Трекеры (\(enabledCount))")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.bordered)
                             }
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 18)
+                        .padding(.vertical, 14)
                     }
                 } else {
                     Section("Результаты (\(filteredResults.count))") {
@@ -237,6 +292,12 @@ struct TrackerSearchView: View {
                     }
                 }
             }
+            .alert("Недоступные трекеры", isPresented: $showErrorsAlert) {
+                Button("Настроить") { showSourcesSheet = true }
+                Button("Закрыть", role: .cancel) {}
+            } message: {
+                Text(failedStatuses.map { "\($0.sourceName): \($0.error ?? "ошибка")" }.joined(separator: "\n"))
+            }
             .sheet(isPresented: $showJsonImportSheet) {
                 JsonTrackerImportSheet()
             }
@@ -254,25 +315,23 @@ private struct TrackerResultRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(item.title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(3)
-
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     Text(item.trackerName)
                         .font(.caption2.weight(.bold))
+                        .lineLimit(1)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Color.blue.opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
                         .foregroundStyle(.blue)
 
-                    ForEach(item.badges, id: \.self) { badge in
+                    ForEach(item.badges.prefix(4), id: \.self) { badge in
                         let col: Color = (badge == "4K" || badge == "DV" || badge == "HDR")
                             ? .orange
                             : (badge == "1080p" || badge == "HEVC" ? .purple : .secondary)
                         Text(badge)
                             .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
                             .background(col.opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
@@ -280,6 +339,10 @@ private struct TrackerResultRow: View {
                     }
                 }
             }
+
+            Text(item.title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(3)
 
             HStack {
                 Text(item.formattedSize)
@@ -301,6 +364,7 @@ private struct TrackerResultRow: View {
                 Button(action: onWatchNow) {
                     Label("Смотреть", systemImage: "play.fill")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -309,6 +373,7 @@ private struct TrackerResultRow: View {
                 Button(action: onAddOnly) {
                     Label("В релей", systemImage: "arrow.down.circle")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -327,6 +392,19 @@ private struct JsonTrackerImportSheet: View {
     @State private var replaceExisting = false
     @State private var errorMessage: String?
     @State private var isLoadingURL = false
+
+    private var trimmedInput: String {
+        rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isRemoteURL: Bool {
+        trimmedInput.hasPrefix("http://") || trimmedInput.hasPrefix("https://")
+    }
+
+    private var liveParsedPreview: [TrackerSource]? {
+        guard !trimmedInput.isEmpty, !isRemoteURL else { return nil }
+        return try? TrackerJsonParser.parseFlexibleJSON(trimmedInput)
+    }
 
     var body: some View {
         NavigationStack {
@@ -349,10 +427,21 @@ private struct JsonTrackerImportSheet: View {
 
                 Section("JSON трекеров или ссылка https://.../trackers.json") {
                     TextEditor(text: $rawInput)
-                        .frame(minHeight: 170)
+                        .frame(minHeight: 165)
                         .font(.caption.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+
+                    if isRemoteURL {
+                        Label("Будет загружен удалённый JSON по ссылке", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                    } else if let preview = liveParsedPreview, !preview.isEmpty {
+                        let names = preview.prefix(3).map(\.name).joined(separator: ", ")
+                        Label("Распознано трекеров: \(preview.count) (\(names))", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
 
                     HStack {
                         Button {
@@ -368,6 +457,7 @@ private struct JsonTrackerImportSheet: View {
 
                         Button("Текущий JSON") {
                             rawInput = TrackerPresets.exportJSON(store.trackerSources)
+                            errorMessage = nil
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -399,7 +489,7 @@ private struct JsonTrackerImportSheet: View {
                         Button("Применить") {
                             applyInput()
                         }
-                        .disabled(rawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(trimmedInput.isEmpty)
                     }
                 }
             }
@@ -407,11 +497,10 @@ private struct JsonTrackerImportSheet: View {
     }
 
     private func applyInput() {
-        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+        if isRemoteURL {
             isLoadingURL = true
             Task {
-                let err = await store.importTrackersFromURL(trimmed, replaceExisting: replaceExisting)
+                let err = await store.importTrackersFromURL(trimmedInput, replaceExisting: replaceExisting)
                 isLoadingURL = false
                 if let err {
                     errorMessage = err
@@ -420,7 +509,7 @@ private struct JsonTrackerImportSheet: View {
                 }
             }
         } else {
-            if let err = store.importTrackersFromJSON(trimmed, replaceExisting: replaceExisting) {
+            if let err = store.importTrackersFromJSON(trimmedInput, replaceExisting: replaceExisting) {
                 errorMessage = err
             } else {
                 dismiss()

@@ -458,7 +458,11 @@ final class TorrentStore {
         if let data = UserDefaults.standard.data(forKey: "tracker.sources"),
            let decoded = try? JSONDecoder().decode([TrackerSource].self, from: data),
            !decoded.isEmpty {
-            trackerSources = decoded
+            let migrated = TrackerPresets.migrateLegacySources(decoded)
+            trackerSources = migrated
+            if migrated != decoded {
+                saveTrackerSources()
+            }
         } else {
             trackerSources = TrackerPresets.defaultSources()
             saveTrackerSources()

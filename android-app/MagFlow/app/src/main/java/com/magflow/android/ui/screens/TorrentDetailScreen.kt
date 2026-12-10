@@ -150,11 +150,13 @@ fun TorrentDetailScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
                                 onClick = { viewModel.togglePause(liveSummary) },
-                                modifier = Modifier.weight(1f)
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                modifier = Modifier.weight(1f).height(42.dp)
                             ) {
-                                Icon(if (liveSummary.status == "paused") Icons.Rounded.PlayArrow else Icons.Rounded.Pause, null)
+                                Icon(if (liveSummary.status == "paused") Icons.Rounded.PlayArrow else Icons.Rounded.Pause, null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text(if (liveSummary.status == "paused") "Пуск" else "Пауза")
+                                Text(if (liveSummary.status == "paused") "Пуск" else "Пауза", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
 
                             Button(
@@ -167,12 +169,14 @@ fun TorrentDetailScreen(
                                     }
                                 },
                                 enabled = detail?.files?.isNotEmpty() == true,
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A)),
-                                modifier = Modifier.weight(1f)
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                modifier = Modifier.weight(1f).height(42.dp)
                             ) {
-                                Icon(Icons.Rounded.Download, null)
+                                Icon(Icons.Rounded.Download, null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Выбранные")
+                                Text("Выбранные", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
                         }
 
@@ -180,11 +184,13 @@ fun TorrentDetailScreen(
                             FilledTonalButton(
                                 onClick = { viewModel.downloadArchiveToPhone(torrentId, liveSummary.name) },
                                 enabled = detail?.files?.isNotEmpty() == true,
-                                modifier = Modifier.weight(1f)
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                modifier = Modifier.weight(1f).height(42.dp)
                             ) {
-                                Icon(Icons.Rounded.Archive, null, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.Archive, null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Поток .zip")
+                                Text("Поток .zip", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
 
                             FilledTonalButton(
@@ -198,11 +204,13 @@ fun TorrentDetailScreen(
                                     }
                                 },
                                 enabled = detail?.files?.isNotEmpty() == true,
-                                modifier = Modifier.weight(1f)
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                modifier = Modifier.weight(1f).height(42.dp)
                             ) {
-                                Icon(Icons.Rounded.PlaylistPlay, null, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.PlaylistPlay, null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Плейлист M3U")
+                                Text("Плейлист M3U", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -309,20 +317,24 @@ fun TorrentDetailScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 OutlinedButton(
                                     onClick = { viewModel.reannounce(torrentId) },
-                                    modifier = Modifier.weight(1f)
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(40.dp)
                                 ) {
-                                    Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Трекеры")
+                                    Text("Трекеры", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
 
                                 OutlinedButton(
                                     onClick = { showTrackersDialog = true },
-                                    modifier = Modifier.weight(1f)
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(40.dp)
                                 ) {
-                                    Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.Add, null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Трекер/пир")
+                                    Text("Трекер/пир", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                             }
 
@@ -332,20 +344,24 @@ fun TorrentDetailScreen(
                                         copyToClipboard(context, "Magnet", d.magnetUri)
                                         viewModel.showMessage("Magnet-ссылка скопирована")
                                     },
-                                    modifier = Modifier.weight(1f)
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(40.dp)
                                 ) {
-                                    Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Magnet")
+                                    Text("Magnet", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
 
                                 OutlinedButton(
                                     onClick = { viewModel.purgeCache(torrentId) },
-                                    modifier = Modifier.weight(1f)
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(40.dp)
                                 ) {
-                                    Icon(Icons.Rounded.CleaningServices, null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.CleaningServices, null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Очистить RAM")
+                                    Text("Очистить RAM", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                             }
 
@@ -464,12 +480,13 @@ private fun FileTransferCard(
                 if (file.isMedia) {
                     OutlinedButton(
                         onClick = onStream,
+                        shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).height(38.dp)
                     ) {
                         Icon(Icons.Rounded.LiveTv, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Смотреть", style = MaterialTheme.typography.labelSmall)
+                        Text("Смотреть", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
 
@@ -483,8 +500,10 @@ private fun FileTransferCard(
                             Text(
                                 "${(transfer.progress * 100).toInt()}% • ${Formatters.speed(transfer.speedBps)}",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFF16A34A),
-                                fontWeight = FontWeight.Bold
+                                color = Color(0xFF10B981),
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -494,21 +513,22 @@ private fun FileTransferCard(
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Rounded.CheckCircle, null, tint = Color(0xFF16A34A), modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.CheckCircle, null, tint = Color(0xFF10B981), modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("В Загрузках", style = MaterialTheme.typography.labelSmall, color = Color(0xFF16A34A))
+                            Text("В Загрузках", style = MaterialTheme.typography.labelSmall, color = Color(0xFF10B981), maxLines = 1, softWrap = false)
                         }
                     }
                     else -> {
                         FilledTonalButton(
                             onClick = onDownload,
                             enabled = file.length > 0,
+                            shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).height(38.dp)
                         ) {
                             Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Скачать", style = MaterialTheme.typography.labelSmall)
+                            Text("Скачать", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

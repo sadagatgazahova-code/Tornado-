@@ -137,7 +137,11 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
         val loadedTrackers = if (trackersJson != null) {
             runCatching { json.decodeFromString<List<TrackerSource>>(trackersJson) }.getOrNull()
         } else null
-        val trackers = if (!loadedTrackers.isNullOrEmpty()) loadedTrackers else TrackerPresets.defaultSources()
+        val trackers = if (!loadedTrackers.isNullOrEmpty()) {
+            TrackerPresets.migrateLegacySources(loadedTrackers)
+        } else {
+            TrackerPresets.defaultSources()
+        }
 
         _uiState.update {
             it.copy(

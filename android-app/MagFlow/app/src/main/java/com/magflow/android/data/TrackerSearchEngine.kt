@@ -200,7 +200,7 @@ class TrackerSearchEngine {
                 .orEmpty()
             if (magnet.isBlank()) {
                 val hash = obj.str("info_hash", "infoHash", "hash", "btih")
-                if (!hash.isNullOrBlank()) {
+                if (!hash.isNullOrBlank() && !hash.all { it == '0' }) {
                     magnet = buildMagnetFromHash(hash, title)
                 }
             }
@@ -212,7 +212,13 @@ class TrackerSearchEngine {
             val leechers = obj.intVal(source.leechersField, "pir", "leechers", "Leechers", "peers", "Peers")
             val trackerName = obj.str(source.trackerField, "tracker", "Tracker", "indexer")?.takeIf { it.isNotBlank() }
                 ?: source.name
-            val quality = obj.str(source.qualityField, "quality", "videotype", "resolution").orEmpty()
+            val rawQualityNum = obj.intVal(source.qualityField, "quality")
+            val qualityStr = obj.str(source.qualityField, "quality", "videotype", "resolution").orEmpty()
+            val quality = when {
+                rawQualityNum >= 2160 -> "2160p"
+                rawQualityNum > 0 -> "${rawQualityNum}p"
+                else -> qualityStr
+            }
             val voice = extractVoice(obj)
             val poster = obj.str(source.posterField, "poster", "cover", "image")
             val year = obj.intVal("relased", "released", "year").takeIf { it in 1900..2099 }

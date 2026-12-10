@@ -189,7 +189,10 @@ final class TrackerSearchService {
 
             var magnet = strVal(obj, keys: [source.magnetField, "magnet", "MagnetUri", "magnetUri", "magnet_uri", "magnetLink", "link", "Link"]) ?? ""
             if magnet.isEmpty, let hash = strVal(obj, keys: ["info_hash", "infoHash", "hash", "btih"]) {
-                magnet = buildMagnetFromHash(hash, title: title)
+                let isZeroPlaceholder = hash.allSatisfy { $0 == "0" }
+                if !isZeroPlaceholder && hash.count >= 32 {
+                    magnet = buildMagnetFromHash(hash, title: title)
+                }
             }
             guard magnet.lowercased().hasPrefix("magnet:") else { continue }
 
@@ -198,7 +201,7 @@ final class TrackerSearchService {
             let seeders = intVal(firstAny(obj, keys: [source.seedersField, "sid", "seeders", "Seeders", "seeds", "Seeds"]))
             let leechers = intVal(firstAny(obj, keys: [source.leechersField, "pir", "leechers", "Leechers", "peers", "Peers"]))
             let trackerName = strVal(obj, keys: [source.trackerField, "tracker", "Tracker", "indexer"]) ?? source.name
-            let quality = strVal(obj, keys: [source.qualityField, "quality", "videotype", "resolution"]) ?? ""
+            let quality = extractQuality(obj, key: source.qualityField)
             let voice = extractVoice(obj)
             let poster = strVal(obj, keys: [source.posterField, "poster", "cover", "image"])
             let yearRaw = intVal(firstAny(obj, keys: ["relased", "released", "year"]))
@@ -387,6 +390,34 @@ final class TrackerSearchService {
         default: mult = 1
         }
         return UInt64(max(0, val * mult))
+    }
+
+    private func extractQuality(_ dict: [String: Any], key: String) -> String {
+        var parts: [String] = []
+        let candidates = [key, "quality", "resolution"].filter { !$0.isEmpty }
+        for k in candidates {
+            if let num = dict[k] as? NSNumber {
+                let v = num.intValue
+                if v >= 360 {
+                    parts.append("\(v)p")
+                    break
+                }
+            } else if let str = dict[k] as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    if let v = Int(trimmed), v >= 360 {
+                        parts.append("\(v)p")
+                    } else {
+                        parts.append(trimmed)
+                    }
+                    break
+                }
+            }
+        }
+        if let vt = strVal(dict, keys: ["videotype"]), !vt.isEmpty, vt.lowercased() != "sdr" {
+            parts.append(vt.uppercased())
+        }
+        return parts.joined(separator: " ")
     }
 
     private func extractVoice(_ dict: [String: Any]) -> String {
