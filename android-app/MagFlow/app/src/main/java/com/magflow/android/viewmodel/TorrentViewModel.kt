@@ -8,6 +8,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.magflow.android.data.ApiClient
 import com.magflow.android.data.DirectDownloadManager
+import com.magflow.android.data.TrackerSearchEngine
+import com.magflow.android.model.CinemaPlaybackRequest
+import com.magflow.android.model.CinemaPlaylistItem
 import com.magflow.android.model.Formatters
 import com.magflow.android.model.LocalTransfer
 import com.magflow.android.model.ServerHealth
@@ -17,6 +20,11 @@ import com.magflow.android.model.SharedFileItem
 import com.magflow.android.model.TorrentDetail
 import com.magflow.android.model.TorrentFileInfo
 import com.magflow.android.model.TorrentSummary
+import com.magflow.android.model.TrackerJsonParser
+import com.magflow.android.model.TrackerPresets
+import com.magflow.android.model.TrackerSearchResult
+import com.magflow.android.model.TrackerSource
+import com.magflow.android.model.TrackerSourceStatus
 import com.magflow.android.model.TransferState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,7 +59,14 @@ data class MagFlowUiState(
     val detectedClipboardMagnet: String? = null,
     val pendingMagnetForSheet: String = "",
     val showAddMagnetSheet: Boolean = false,
-    val snackbarMessage: String? = null
+    val snackbarMessage: String? = null,
+    val trackerSources: List<TrackerSource> = emptyList(),
+    val searchResults: List<TrackerSearchResult> = emptyList(),
+    val searchSourceStatuses: List<TrackerSourceStatus> = emptyList(),
+    val isSearchingTrackers: Boolean = false,
+    val lastSearchQuery: String = "",
+    val activeCinemaRequest: CinemaPlaybackRequest? = null,
+    val preparingInstantWatchTitle: String? = null
 ) {
     val activeProfile: ServerProfile?
         get() = profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
@@ -76,6 +91,7 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
     private val prefs = application.getSharedPreferences("magflow_prefs", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     val downloadManager = DirectDownloadManager(application)
+    private val trackerEngine = TrackerSearchEngine()
 
     private val _uiState = MutableStateFlow(MagFlowUiState())
     val uiState: StateFlow<MagFlowUiState> = _uiState.asStateFlow()
@@ -117,15 +133,29 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
             ?.takeIf { id -> profiles.any { it.id == id } }
             ?: profiles.first().id
 
+        val trackersJson = prefs.getString("tracker_sources", null)
+        val loadedTrackers = if (trackersJson != null) {
+            runCatching { json.decodeFromString<List<TrackerSource>>(trackersJson) }.getOrNull()
+        } else null
+        val trackers = if (!loadedTrackers.isNullOrEmpty()) loadedTrackers else TrackerPresets.defaultSources()
+
         _uiState.update {
             it.copy(
                 profiles = profiles,
                 activeProfileId = activeId,
                 autoDownloadToPhone = prefs.getBoolean("pref_auto_dl", false),
-                turboParallelTransfer = prefs.getBoolean("pref_turbo", true)
+                turboParallelTransfer = prefs.getBoolean("pref_turbo", true),
+                trackerSources = trackers
             )
         }
         persistProfiles()
+        persistTrackerSources()
+    }
+
+    private fun persistTrackerSources() {
+        prefs.edit()
+            .putString("tracker_sources", json.encodeToString(_uiState.value.trackerSources))
+            .apply()
     }
 
     private fun persistProfiles() {
@@ -548,6 +578,193 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearMessage() {
         _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    // MARK: - Tracker Search & JSON Import ("Paste JSON & Go")
+
+    fun searchTrackers(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        val sources = _uiState.value.trackerSources
+        if (sources.none { it.enabled }) {
+            showMessage("Включите хотя бы один трекер или вставьте JSON")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isSearchingTrackers = true,
+                    lastSearchQuery = clean,
+                    searchSourceStatuses = emptyList()
+                )
+            }
+            val batch = trackerEngine.searchAll(clean, sources)
+            _uiState.update {
+                it.copy(
+                    isSearchingTrackers = false,
+                    searchResults = batch.results,
+                    searchSourceStatuses = batch.statuses
+                )
+            }
+        }
+    }
+
+    fun importTrackersFromJson(rawJson: String, replaceExisting: Boolean, onDone: (String?) -> Unit) {
+        val parsed = TrackerJsonParser.parseFlexibleJson(rawJson)
+        parsed.onSuccess { incoming ->
+            _uiState.update { st ->
+                val merged = if (replaceExisting) {
+                    incoming
+                } else {
+                    val existing = st.trackerSources.toMutableList()
+                    for (item in incoming) {
+                        val idx = existing.indexOfFirst {
+                            it.name.equals(item.name, ignoreCase = true) && it.url.equals(item.url, ignoreCase = true)
+                        }
+                        if (idx >= 0) existing[idx] = item else existing.add(0, item)
+                    }
+                    existing
+                }
+                st.copy(trackerSources = merged)
+            }
+            persistTrackerSources()
+            showMessage("Подключено трекеров из JSON: ${incoming.size}")
+            onDone(null)
+        }.onFailure { err ->
+            onDone(err.localizedMessage ?: "Некорректный JSON")
+        }
+    }
+
+    fun importTrackersFromUrl(url: String, replaceExisting: Boolean, onDone: (String?) -> Unit) {
+        viewModelScope.launch {
+            runCatching { trackerEngine.fetchRemoteJson(url) }
+                .onSuccess { raw -> importTrackersFromJson(raw, replaceExisting, onDone) }
+                .onFailure { err -> onDone("Не удалось загрузить JSON: ${err.localizedMessage ?: "ошибка"}") }
+        }
+    }
+
+    fun toggleTrackerSource(id: String, enabled: Boolean) {
+        _uiState.update { st ->
+            st.copy(trackerSources = st.trackerSources.map { if (it.id == id) it.copy(enabled = enabled) else it })
+        }
+        persistTrackerSources()
+    }
+
+    fun deleteTrackerSource(id: String) {
+        _uiState.update { st ->
+            st.copy(trackerSources = st.trackerSources.filterNot { it.id == id })
+        }
+        persistTrackerSources()
+    }
+
+    fun resetDefaultTrackers() {
+        _uiState.update { it.copy(trackerSources = TrackerPresets.defaultSources()) }
+        persistTrackerSources()
+        showMessage("Трекеры по умолчанию восстановлены")
+    }
+
+    // MARK: - Built-in Cinema Video Player & Resume Persistence
+
+    fun openCinemaForTorrent(torrentId: String, torrentName: String, files: List<TorrentFileInfo>, clickedFileIndex: Int) {
+        val client = currentApiClient() ?: return
+        val mediaFiles = files.filter { it.isMedia }.ifEmpty { files.filter { it.index == clickedFileIndex } }
+        val playlist = mediaFiles.map { f ->
+            CinemaPlaylistItem(
+                id = "$torrentId:${f.index}",
+                title = f.name,
+                subtitle = torrentName,
+                streamUrl = client.streamFileUrl(torrentId, f.index),
+                torrentId = torrentId,
+                fileIndex = f.index,
+                sizeBytes = f.length
+            )
+        }
+        if (playlist.isEmpty()) return
+        val startIdx = playlist.indexOfFirst { it.fileIndex == clickedFileIndex }.coerceAtLeast(0)
+        _uiState.update { it.copy(activeCinemaRequest = CinemaPlaybackRequest(playlist, startIdx)) }
+    }
+
+    fun openCinemaForLocalFile(item: SharedFileItem, allLocalFiles: List<SharedFileItem>) {
+        val videos = allLocalFiles.filter { isVideoFileName(it.name) }
+        val list = videos.ifEmpty { listOf(item) }
+        val playlist = list.map { f ->
+            CinemaPlaylistItem(
+                id = "local:${f.name}",
+                title = f.name,
+                subtitle = "Загрузки / MagFlow",
+                streamUrl = f.uri.toString(),
+                sizeBytes = f.sizeBytes
+            )
+        }
+        val startIdx = playlist.indexOfFirst { it.title == item.name }.coerceAtLeast(0)
+        _uiState.update { it.copy(activeCinemaRequest = CinemaPlaybackRequest(playlist, startIdx)) }
+    }
+
+    fun instantWatchFromTracker(result: TrackerSearchResult) {
+        viewModelScope.launch {
+            val client = currentApiClient()
+            if (client == null) {
+                showMessage("Сначала настройте подключение к серверу")
+                return@launch
+            }
+            _uiState.update { it.copy(preparingInstantWatchTitle = result.title) }
+            try {
+                val created = client.addMagnet(result.magnetUri, sequential = true)
+                _uiState.update { st ->
+                    val list = if (st.torrents.any { it.id == created.id }) st.torrents else listOf(created) + st.torrents
+                    st.copy(torrents = list)
+                }
+
+                // Wait up to 25 seconds for BEP 9 ut_metadata so we know video files immediately
+                var resolved: TorrentDetail? = null
+                for (attempt in 0 until 50) {
+                    val d = runCatching { client.getDetail(created.id) }.getOrNull()
+                    if (d != null && d.files.isNotEmpty()) {
+                        resolved = d
+                        break
+                    }
+                    delay(500)
+                }
+
+                _uiState.update { it.copy(preparingInstantWatchTitle = null) }
+
+                if (resolved == null) {
+                    showMessage("Торрент добавлен — откройте его во вкладке «Загрузки», как только найдутся пиры")
+                    return@launch
+                }
+
+                val mediaFiles = resolved.files.filter { it.isMedia }.sortedByDescending { it.length }
+                val target = mediaFiles.firstOrNull() ?: resolved.files.maxByOrNull { it.length }
+                if (target != null) {
+                    openCinemaForTorrent(
+                        torrentId = resolved.id,
+                        torrentName = resolved.name,
+                        files = resolved.files,
+                        clickedFileIndex = target.index
+                    )
+                } else {
+                    showMessage("В раздаче не найдено видеофайлов")
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(preparingInstantWatchTitle = null) }
+                showMessage(e.localizedMessage ?: "Не удалось запустить поток")
+            }
+        }
+    }
+
+    fun closeCinema() {
+        _uiState.update { it.copy(activeCinemaRequest = null) }
+    }
+
+    fun savePlaybackPosition(mediaId: String, positionMs: Long) {
+        prefs.edit().putLong("pos_$mediaId", positionMs).apply()
+    }
+
+    fun loadPlaybackPosition(mediaId: String): Long = prefs.getLong("pos_$mediaId", 0L)
+
+    fun isVideoFileName(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in setOf("mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "3gp")
     }
 
     override fun onCleared() {

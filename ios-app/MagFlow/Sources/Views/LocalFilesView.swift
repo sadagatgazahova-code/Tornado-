@@ -49,7 +49,11 @@ struct LocalFilesView: View {
                     Section("Скачанные файлы (\(store.sharedFiles.count))") {
                         ForEach(store.sharedFiles) { item in
                             Button {
-                                previewURL = item.url
+                                if store.isVideoFileName(item.name) {
+                                    store.openCinemaForLocalFile(item)
+                                } else {
+                                    previewURL = item.url
+                                }
                             } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: iconName(for: item))

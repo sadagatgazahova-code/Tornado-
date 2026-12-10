@@ -1,0 +1,481 @@
+package com.magflow.android.model
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.util.UUID
+
+@Serializable
+enum class TrackerKind {
+    @SerialName("jacred") JACRED,
+    @SerialName("torznab") TORZNAB,
+    @SerialName("json_api") JSON_API,
+    @SerialName("html") HTML_MAGNET,
+    @SerialName("yts") YTS;
+
+    val displayName: String
+        get() = when (this) {
+            JACRED -> "JacRed / JSON"
+            TORZNAB -> "Torznab / Jackett"
+            JSON_API -> "Custom JSON API"
+            HTML_MAGNET -> "HTML / Трекер"
+            YTS -> "YTS API"
+        }
+}
+
+@Serializable
+data class TrackerSource(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val kind: TrackerKind = TrackerKind.JACRED,
+    val url: String,
+    val searchPath: String = "/api/v1.0/torrents?search={query}",
+    val trackerFilter: String = "",
+    val apiKey: String = "",
+    val cookie: String = "",
+    val headers: Map<String, String> = emptyMap(),
+    val enabled: Boolean = true,
+    val badge: String = "RU",
+    val resultsPath: String = "",
+    val titleField: String = "title",
+    val magnetField: String = "magnet",
+    val sizeField: String = "size",
+    val seedersField: String = "sid",
+    val leechersField: String = "pir",
+    val trackerField: String = "tracker",
+    val qualityField: String = "quality",
+    val posterField: String = "poster"
+)
+
+data class TrackerSearchResult(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val magnetUri: String,
+    val sizeBytes: Long = 0L,
+    val sizeLabel: String = "",
+    val seeders: Int = 0,
+    val leechers: Int = 0,
+    val trackerName: String,
+    val sourceId: String,
+    val quality: String = "",
+    val voice: String = "",
+    val year: Int? = null,
+    val posterUrl: String? = null,
+    val detailsUrl: String? = null
+) {
+    val formattedSize: String
+        get() = when {
+            sizeBytes > 0L -> Formatters.bytes(sizeBytes)
+            sizeLabel.isNotBlank() -> sizeLabel
+            else -> "—"
+        }
+
+    val badges: List<String>
+        get() = extractMediaBadges(title, quality, voice)
+}
+
+data class TrackerSourceStatus(
+    val sourceId: String,
+    val sourceName: String,
+    val count: Int,
+    val error: String? = null
+)
+
+data class CinemaPlaylistItem(
+    val id: String,
+    val title: String,
+    val subtitle: String = "",
+    val streamUrl: String,
+    val torrentId: String? = null,
+    val fileIndex: Int? = null,
+    val sizeBytes: Long = 0L
+)
+
+data class CinemaPlaybackRequest(
+    val playlist: List<CinemaPlaylistItem>,
+    val startIndex: Int = 0
+)
+
+fun extractMediaBadges(title: String, explicitQuality: String = "", voice: String = ""): List<String> {
+    val upper = "$title $explicitQuality".uppercase()
+    val out = mutableListOf<String>()
+    when {
+        upper.contains("2160P") || upper.contains("4K") || upper.contains("UHD") -> out.add("4K")
+        upper.contains("1080P") || upper.contains("1080I") -> out.add("1080p")
+        upper.contains("720P") -> out.add("720p")
+        upper.contains("480P") -> out.add("480p")
+    }
+    if (upper.contains("DOLBY VISION") || Regex("\\bDV\\b").containsMatchIn(upper)) out.add("DV")
+    if (upper.contains("HDR10+") || upper.contains("HDR")) out.add("HDR")
+    if (upper.contains("HEVC") || upper.contains("X265") || upper.contains("H.265") || upper.contains("H265")) {
+        out.add("HEVC")
+    }
+    when {
+        upper.contains("REMUX") -> out.add("Remux")
+        upper.contains("BLURAY") || upper.contains("BDRIP") || upper.contains("BDREMUX") -> out.add("BDRip")
+        upper.contains("WEB-DL") || upper.contains("WEBDL") -> out.add("WEB-DL")
+        upper.contains("WEBRIP") -> out.add("WEBRip")
+    }
+    if (voice.isNotBlank()) {
+        out.add(voice.take(18))
+    } else if (upper.contains("DUB") || upper.contains("ДУБЛЯЖ") || upper.contains("ЛИЦЕНЗИЯ")) {
+        out.add("Дубляж")
+    }
+    return out.distinct().take(5)
+}
+
+object TrackerPresets {
+    private val prettyJson = Json {
+        prettyPrint = true
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+    }
+
+    fun defaultSources(): List<TrackerSource> = listOf(
+        TrackerSource(
+            id = "preset-rutracker-jacred",
+            name = "RuTracker",
+            kind = TrackerKind.JACRED,
+            url = "https://jacred.xyz",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=rutracker",
+            trackerFilter = "rutracker",
+            badge = "RU",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-rutor-jacred",
+            name = "Rutor",
+            kind = TrackerKind.JACRED,
+            url = "https://jacred.xyz",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=rutor",
+            trackerFilter = "rutor",
+            badge = "RU",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-nnmclub-jacred",
+            name = "NNM-Club",
+            kind = TrackerKind.JACRED,
+            url = "https://jacred.xyz",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=nnmclub",
+            trackerFilter = "nnmclub",
+            badge = "RU",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-kinozal-jacred",
+            name = "Kinozal",
+            kind = TrackerKind.JACRED,
+            url = "https://jacred.xyz",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=kinozal",
+            trackerFilter = "kinozal",
+            badge = "RU",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-yts-api",
+            name = "YTS Movies",
+            kind = TrackerKind.YTS,
+            url = "https://yts.mx",
+            searchPath = "/api/v2/list_movies.json?query_term={query}&sort_by=seeds&limit=25",
+            badge = "4K/EN",
+            enabled = true
+        )
+    )
+
+    val templates: List<Pair<String, String>> = listOf(
+        "RuTracker + Rutor + NNM (JacRed)" to """
+            {
+              "host": "https://jacred.xyz",
+              "apikey": "",
+              "trackers": ["rutracker", "rutor", "nnmclub", "kinozal", "megapeer", "bitru"]
+            }
+        """.trimIndent(),
+        "Jackett / Prowlarr (Torznab)" to """
+            {
+              "name": "Jackett — RuTracker",
+              "type": "torznab",
+              "url": "http://127.0.0.1:9117/api/v2.0/indexers/rutracker/results/torznab",
+              "apiKey": "ВАШ_JACKETT_API_KEY",
+              "badge": "RU"
+            }
+        """.trimIndent(),
+        "Прямой Rutor (HTML)" to """
+            {
+              "name": "Rutor Direct",
+              "type": "html",
+              "url": "https://rutor.info",
+              "searchPath": "/search/0/0/100/2/{query}",
+              "badge": "RU"
+            }
+        """.trimIndent(),
+        "Прямой RuTracker (Cookie)" to """
+            {
+              "name": "RuTracker Cookie",
+              "type": "html",
+              "url": "https://rutracker.org",
+              "searchPath": "/forum/tracker.php?nm={query}",
+              "cookie": "bb_session=ВСТАВЬТЕ_СВОЮ_COOKIE",
+              "badge": "RU"
+            }
+        """.trimIndent(),
+        "Свой JSON API" to """
+            {
+              "name": "Мой JSON трекер",
+              "type": "json_api",
+              "url": "https://example.com",
+              "searchPath": "/api/search?q={query}",
+              "resultsPath": "results",
+              "titleField": "title",
+              "magnetField": "magnet",
+              "sizeField": "size",
+              "seedersField": "seeders",
+              "leechersField": "leechers",
+              "badge": "JSON"
+            }
+        """.trimIndent()
+    )
+
+    fun exportToJson(sources: List<TrackerSource>): String = prettyJson.encodeToString(sources)
+}
+
+object TrackerJsonParser {
+    private val lenientJson = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    /**
+     * Parses virtually any tracker JSON snippet pasted by the user:
+     * 1. Single TrackerSource JSON object `{ "name": "RuTracker", "url": "...", ... }`
+     * 2. Array of tracker objects `[ { ... }, { ... } ]`
+     * 3. Wrapped `{ "trackers": [...] }`, `{ "sources": [...] }`, `{ "indexers": [...] }`, `{ "plugins": [...] }`
+     * 4. Shorthand JacRed/Jackett bundle: `{ "host": "https://jacred.xyz", "apikey": "...", "trackers": ["rutracker", "rutor"] }`
+     */
+    fun parseFlexibleJson(rawInput: String): Result<List<TrackerSource>> = runCatching {
+        val trimmed = rawInput.trim()
+        require(trimmed.isNotEmpty()) { "Вставьте JSON-конфиг трекеров" }
+        val root = lenientJson.parseToJsonElement(trimmed)
+        val parsed = extractSources(root)
+        require(parsed.isNotEmpty()) { "Не найдено ни одного трекера в JSON. Укажите хотя бы поле url/host." }
+        parsed
+    }
+
+    private fun extractSources(element: JsonElement): List<TrackerSource> {
+        return when (element) {
+            is JsonArray -> element.mapNotNull { parseSingleObject(it) }
+            is JsonObject -> {
+                // Shorthand bundle: { "host": "...", "apikey": "...", "trackers": ["rutracker", "rutor"] }
+                val host = element.stringVal("host", "server", "baseUrl", "base_url", "jacred", "jackett")
+                val apiKey = element.stringVal("apikey", "apiKey", "api_key", "key", "token").orEmpty()
+                val cookie = element.stringVal("cookie", "cookies").orEmpty()
+                val headers = element.headersMap()
+
+                val arrayField = element["trackers"]
+                    ?: element["sources"]
+                    ?: element["indexers"]
+                    ?: element["plugins"]
+                    ?: element["items"]
+
+                if (arrayField is JsonArray) {
+                    val out = mutableListOf<TrackerSource>()
+                    for (item in arrayField) {
+                        if (item is JsonPrimitive && item.isString && !host.isNullOrBlank()) {
+                            val trackerSlug = item.content.trim()
+                            if (trackerSlug.isNotEmpty()) {
+                                out.add(
+                                    buildBundleTracker(
+                                        host = host,
+                                        slug = trackerSlug,
+                                        apiKey = apiKey,
+                                        cookie = cookie,
+                                        headers = headers,
+                                        explicitType = element.stringVal("type", "kind")
+                                    )
+                                )
+                            }
+                        } else {
+                            parseSingleObject(item, fallbackHost = host, fallbackApiKey = apiKey)?.let { out.add(it) }
+                        }
+                    }
+                    if (out.isNotEmpty()) return out
+                }
+
+                // Single tracker object
+                listOfNotNull(parseSingleObject(element))
+            }
+            else -> emptyList()
+        }
+    }
+
+    private fun buildBundleTracker(
+        host: String,
+        slug: String,
+        apiKey: String,
+        cookie: String,
+        headers: Map<String, String>,
+        explicitType: String?
+    ): TrackerSource {
+        val cleanHost = host.trim().trimEnd('/')
+        val lower = slug.lowercase()
+        val niceName = when (lower) {
+            "rutracker" -> "RuTracker"
+            "rutor" -> "Rutor"
+            "nnmclub", "nnm-club", "nnm" -> "NNM-Club"
+            "kinozal" -> "Kinozal"
+            "megapeer" -> "MegaPeer"
+            "bitru" -> "BitRu"
+            "toloka" -> "Toloka"
+            "selezen" -> "Selezen"
+            "lostfilm" -> "LostFilm"
+            "anilibria" -> "AniLibria"
+            "1337x" -> "1337x"
+            "all" -> "Все трекеры"
+            else -> slug.replaceFirstChar { it.uppercase() }
+        }
+        val kind = detectKind(explicitType, cleanHost, "")
+        val searchPath = when (kind) {
+            TrackerKind.TORZNAB -> "/api/v2.0/indexers/$lower/results/torznab/api?t=search&q={query}&apikey={apikey}"
+            else -> {
+                val base = if (lower == "all") "/api/v1.0/torrents?search={query}" else "/api/v1.0/torrents?search={query}&tracker=$lower"
+                if (apiKey.isNotBlank()) "$base&apikey={apikey}" else base
+            }
+        }
+        return TrackerSource(
+            name = niceName,
+            kind = kind,
+            url = cleanHost,
+            searchPath = searchPath,
+            trackerFilter = if (lower == "all") "" else lower,
+            apiKey = apiKey,
+            cookie = cookie,
+            headers = headers,
+            enabled = true,
+            badge = if (lower in setOf("1337x", "yts", "nyaa", "rarbg")) "EN" else "RU"
+        )
+    }
+
+    private fun parseSingleObject(
+        element: JsonElement,
+        fallbackHost: String? = null,
+        fallbackApiKey: String = ""
+    ): TrackerSource? {
+        val obj = element as? JsonObject ?: return null
+        val rawUrl = obj.stringVal("url", "baseUrl", "base_url", "host", "endpoint", "api")
+            ?: fallbackHost
+            ?: return null
+        val cleanUrl = rawUrl.trim().trimEnd('/')
+        if (cleanUrl.isBlank()) return null
+
+        val explicitType = obj.stringVal("type", "kind", "protocol", "engine")
+        val rawSearchPath = obj.stringVal("searchPath", "search_path", "searchUrl", "search_url", "path")
+        val trackerFilter = obj.stringVal("tracker", "trackerFilter", "tracker_filter", "indexer").orEmpty()
+        val apiKey = obj.stringVal("apiKey", "apikey", "api_key", "key", "token") ?: fallbackApiKey
+        val cookie = obj.stringVal("cookie", "cookies").orEmpty()
+        val headers = obj.headersMap()
+
+        val kind = detectKind(explicitType, cleanUrl, rawSearchPath.orEmpty())
+        val defaultPath = when (kind) {
+            TrackerKind.JACRED -> {
+                val q = if (trackerFilter.isNotBlank()) "/api/v1.0/torrents?search={query}&tracker=$trackerFilter" else "/api/v1.0/torrents?search={query}"
+                if (apiKey.isNotBlank()) "$q&apikey={apikey}" else q
+            }
+            TrackerKind.TORZNAB -> {
+                if (cleanUrl.contains("?") || cleanUrl.endsWith("/api")) {
+                    "?t=search&q={query}&apikey={apikey}"
+                } else {
+                    "/api?t=search&q={query}&apikey={apikey}"
+                }
+            }
+            TrackerKind.YTS -> "/api/v2/list_movies.json?query_term={query}&sort_by=seeds&limit=25"
+            TrackerKind.HTML_MAGNET -> {
+                when {
+                    cleanUrl.contains("rutor", true) -> "/search/0/0/100/2/{query}"
+                    cleanUrl.contains("rutracker", true) -> "/forum/tracker.php?nm={query}"
+                    cleanUrl.contains("nnm", true) -> "/forum/tracker.php?nm={query}"
+                    else -> "/?s={query}"
+                }
+            }
+            TrackerKind.JSON_API -> "/api/search?q={query}"
+        }
+
+        val name = obj.stringVal("name", "title", "label")
+            ?: trackerFilter.takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() }
+            ?: cleanUrl.removePrefix("https://").removePrefix("http://").substringBefore("/")
+
+        val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
+        val badge = obj.stringVal("badge", "tag", "lang", "category") ?: when (kind) {
+            TrackerKind.TORZNAB -> "TZB"
+            TrackerKind.YTS -> "4K"
+            TrackerKind.JSON_API -> "JSON"
+            else -> "RU"
+        }
+
+        return TrackerSource(
+            id = obj.stringVal("id") ?: UUID.randomUUID().toString(),
+            name = name,
+            kind = kind,
+            url = cleanUrl,
+            searchPath = rawSearchPath?.takeIf { it.isNotBlank() } ?: defaultPath,
+            trackerFilter = trackerFilter,
+            apiKey = apiKey,
+            cookie = cookie,
+            headers = headers,
+            enabled = enabled,
+            badge = badge.take(8),
+            resultsPath = obj.stringVal("resultsPath", "results_path", "itemsPath", "dataPath").orEmpty(),
+            titleField = obj.stringVal("titleField", "title_field") ?: "title",
+            magnetField = obj.stringVal("magnetField", "magnet_field") ?: "magnet",
+            sizeField = obj.stringVal("sizeField", "size_field") ?: "size",
+            seedersField = obj.stringVal("seedersField", "seeders_field") ?: "sid",
+            leechersField = obj.stringVal("leechersField", "leechers_field") ?: "pir",
+            trackerField = obj.stringVal("trackerField", "tracker_field") ?: "tracker",
+            qualityField = obj.stringVal("qualityField", "quality_field") ?: "quality",
+            posterField = obj.stringVal("posterField", "poster_field") ?: "poster"
+        )
+    }
+
+    private fun detectKind(explicit: String?, url: String, searchPath: String): TrackerKind {
+        val e = explicit?.lowercase()?.trim().orEmpty()
+        val combined = "$url $searchPath".lowercase()
+        return when {
+            e in setOf("torznab", "jackett", "prowlarr", "xml", "rss") -> TrackerKind.TORZNAB
+            e in setOf("jacred", "torrserver", "lampa") -> TrackerKind.JACRED
+            e in setOf("yts") -> TrackerKind.YTS
+            e in setOf("html", "scrape", "scraper", "web", "rutor", "rutracker", "nnmclub") -> TrackerKind.HTML_MAGNET
+            e in setOf("json", "json_api", "api", "rest") -> TrackerKind.JSON_API
+            combined.contains("torznab") || combined.contains("t=search") || combined.contains("/indexers/") -> TrackerKind.TORZNAB
+            combined.contains("yts.") || combined.contains("list_movies.json") -> TrackerKind.YTS
+            combined.contains("jacred") || combined.contains("/api/v1.0/torrents") -> TrackerKind.JACRED
+            combined.contains("rutor.") || combined.contains("rutracker.") || combined.contains("nnmclub.") -> TrackerKind.HTML_MAGNET
+            else -> TrackerKind.JSON_API
+        }
+    }
+
+    private fun JsonObject.stringVal(vararg keys: String): String? {
+        for (k in keys) {
+            val v = this[k]?.jsonPrimitive?.contentOrNull?.trim()
+            if (!v.isNullOrEmpty()) return v
+        }
+        return null
+    }
+
+    private fun JsonObject.headersMap(): Map<String, String> {
+        val hObj = this["headers"] as? JsonObject ?: return emptyMap()
+        val out = mutableMapOf<String, String>()
+        for ((k, v) in hObj) {
+            v.jsonPrimitive.contentOrNull?.let { out[k] = it }
+        }
+        return out
+    }
+}

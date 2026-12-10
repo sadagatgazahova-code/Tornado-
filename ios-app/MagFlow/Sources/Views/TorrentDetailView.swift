@@ -1,11 +1,6 @@
 import SwiftUI
 import UIKit
 
-private struct StreamPlayTarget: Identifiable {
-    let id = UUID()
-    let url: URL
-}
-
 struct TorrentDetailView: View {
     @Environment(TorrentStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -17,7 +12,6 @@ struct TorrentDetailView: View {
     @State private var showDeleteConfirm = false
     @State private var showAddTrackers = false
     @State private var trackerInput = ""
-    @State private var activeStreamTarget: StreamPlayTarget?
 
     private var summary: TorrentSummary {
         store.torrents.first(where: { $0.id == torrentId }) ?? initialSummary
@@ -127,9 +121,12 @@ struct TorrentDetailView: View {
                             onToggleSelect: { toggleFileSelection(fileIndex: file.index) },
                             onDownloadToPhone: { store.downloadFileToPhone(torrentId: torrentId, file: file) },
                             onStreamBuiltIn: {
-                                if let url = store.streamURL(torrentId: torrentId, fileIndex: file.index) {
-                                    activeStreamTarget = StreamPlayTarget(url: url)
-                                }
+                                store.openCinemaForTorrent(
+                                    torrentId: torrentId,
+                                    torrentName: summary.name,
+                                    files: detail.files,
+                                    clickedFileIndex: file.index
+                                )
                             },
                             onOpenInVLC: {
                                 openInExternalPlayer(schemePrefix: "vlc-x-callback://x-callback-url/stream?url=", fileIndex: file.index)
@@ -247,10 +244,6 @@ struct TorrentDetailView: View {
                 await reloadDetail()
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
-        }
-        .fullScreenCover(item: $activeStreamTarget) { target in
-            LiveStreamPlayerSheet(url: target.url)
-                .ignoresSafeArea()
         }
         .sheet(isPresented: $showAddTrackers) {
             NavigationStack {
@@ -380,7 +373,7 @@ private struct FileTransferRow: View {
             HStack(spacing: 8) {
                 if file.isMedia {
                     Menu {
-                        Button("Встроенный плеер (AVPlayer)", systemImage: "play.rectangle.fill") {
+                        Button("Кинотеатр MagFlow", systemImage: "play.rectangle.fill") {
                             onStreamBuiltIn()
                         }
                         Button("Открыть в VLC", systemImage: "play.tv") {

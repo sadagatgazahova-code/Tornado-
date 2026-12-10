@@ -259,14 +259,12 @@ fun TorrentDetailScreen(
                         },
                         onDownload = { viewModel.downloadFileToPhone(torrentId, file) },
                         onStream = {
-                            val url = viewModel.streamUrlForFile(torrentId, file.index)
-                            if (url != null) {
-                                val mime = guessStreamMime(file.name)
-                                openMediaStream(context, url, mime) {
-                                    copyToClipboard(context, "Stream URL", url)
-                                    viewModel.showMessage("Плеер не найден — ссылка потока скопирована")
-                                }
-                            }
+                            viewModel.openCinemaForTorrent(
+                                torrentId = torrentId,
+                                torrentName = liveSummary.name,
+                                files = d.files,
+                                clickedFileIndex = file.index
+                            )
                         },
                         onCopyLink = {
                             val url = viewModel.streamUrlForFile(torrentId, file.index)

@@ -35,6 +35,15 @@ final class TorrentStore {
     var showAddMagnetSheet: Bool = false
     var toastMessage: String?
 
+    // MARK: - Trackers Search & Cinema Player State
+    var trackerSources: [TrackerSource] = []
+    var searchResults: [TrackerSearchResult] = []
+    var searchSourceStatuses: [TrackerSourceStatus] = []
+    var isSearchingTrackers: Bool = false
+    var lastSearchQuery: String = ""
+    var activeCinemaRequest: CinemaPlaybackRequest?
+    var preparingInstantWatchTitle: String?
+
     private var autoDownloadQueuedIDs: Set<String> = []
     private var autoDownloadedCompletedIDs: Set<String> = []
     private var wsTask: Task<Void, Never>?
@@ -77,6 +86,7 @@ final class TorrentStore {
         self.allowCellularTransfer = UserDefaults.standard.object(forKey: "pref.allowCellular") as? Bool ?? true
 
         loadProfiles()
+        loadTrackerSources()
         refreshSharedFiles()
         wireDownloadCallbacks()
         connectAndStartWebSocket()
@@ -440,6 +450,192 @@ final class TorrentStore {
                 toastMessage = nil
             }
         }
+    }
+
+    // MARK: - Tracker Search & JSON Import ("Paste JSON & Go")
+
+    private func loadTrackerSources() {
+        if let data = UserDefaults.standard.data(forKey: "tracker.sources"),
+           let decoded = try? JSONDecoder().decode([TrackerSource].self, from: data),
+           !decoded.isEmpty {
+            trackerSources = decoded
+        } else {
+            trackerSources = TrackerPresets.defaultSources()
+            saveTrackerSources()
+        }
+    }
+
+    private func saveTrackerSources() {
+        if let data = try? JSONEncoder().encode(trackerSources) {
+            UserDefaults.standard.set(data, forKey: "tracker.sources")
+        }
+    }
+
+    func searchTrackers(query: String) async {
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        guard trackerSources.contains(where: \.enabled) else {
+            showToast("Включите хотя бы один трекер или вставьте JSON")
+            return
+        }
+        isSearchingTrackers = true
+        lastSearchQuery = clean
+        searchSourceStatuses = []
+        let batch = await TrackerSearchService.shared.searchAll(query: clean, sources: trackerSources)
+        searchResults = batch.results
+        searchSourceStatuses = batch.statuses
+        isSearchingTrackers = false
+    }
+
+    func importTrackersFromJSON(_ raw: String, replaceExisting: Bool) -> String? {
+        do {
+            let incoming = try TrackerJsonParser.parseFlexibleJSON(raw)
+            if replaceExisting {
+                trackerSources = incoming
+            } else {
+                var merged = trackerSources
+                for item in incoming {
+                    if let idx = merged.firstIndex(where: {
+                        $0.name.caseInsensitiveCompare(item.name) == .orderedSame &&
+                        $0.url.caseInsensitiveCompare(item.url) == .orderedSame
+                    }) {
+                        merged[idx] = item
+                    } else {
+                        merged.insert(item, at: 0)
+                    }
+                }
+                trackerSources = merged
+            }
+            saveTrackerSources()
+            showToast("Подключено трекеров из JSON: \(incoming.count)")
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func importTrackersFromURL(_ urlString: String, replaceExisting: Bool) async -> String? {
+        do {
+            let raw = try await TrackerSearchService.shared.fetchRemoteJSON(urlString: urlString)
+            return importTrackersFromJSON(raw, replaceExisting: replaceExisting)
+        } catch {
+            return "Не удалось загрузить JSON: \(error.localizedDescription)"
+        }
+    }
+
+    func toggleTrackerSource(id: String, enabled: Bool) {
+        if let idx = trackerSources.firstIndex(where: { $0.id == id }) {
+            trackerSources[idx].enabled = enabled
+            saveTrackerSources()
+        }
+    }
+
+    func deleteTrackerSource(id: String) {
+        trackerSources.removeAll { $0.id == id }
+        saveTrackerSources()
+    }
+
+    func resetDefaultTrackers() {
+        trackerSources = TrackerPresets.defaultSources()
+        saveTrackerSources()
+        showToast("Трекеры по умолчанию восстановлены")
+    }
+
+    // MARK: - Built-in Cinema Video Player & Resume Persistence
+
+    func openCinemaForTorrent(torrentId: String, torrentName: String, files: [TorrentFileInfo], clickedFileIndex: Int) {
+        let media = files.filter(\.isMedia)
+        let targetList = media.isEmpty ? files.filter { $0.index == clickedFileIndex } : media
+        let playlist: [CinemaPlaylistItem] = targetList.compactMap { f in
+            guard let url = streamURL(torrentId: torrentId, fileIndex: f.index) else { return nil }
+            return CinemaPlaylistItem(
+                id: "\(torrentId):\(f.index)",
+                title: f.name,
+                subtitle: torrentName,
+                streamURL: url,
+                torrentId: torrentId,
+                fileIndex: f.index,
+                sizeBytes: f.length
+            )
+        }
+        guard !playlist.isEmpty else { return }
+        let startIdx = playlist.firstIndex(where: { $0.fileIndex == clickedFileIndex }) ?? 0
+        activeCinemaRequest = CinemaPlaybackRequest(playlist: playlist, startIndex: startIdx)
+    }
+
+    func openCinemaForLocalFile(_ item: SharedFileItem) {
+        let videos = sharedFiles.filter { isVideoFileName($0.name) }
+        let list = videos.isEmpty ? [item] : videos
+        let playlist = list.map { f in
+            CinemaPlaylistItem(
+                id: "local:\(f.name)",
+                title: f.name,
+                subtitle: "Файлы / MagFlow",
+                streamURL: f.url,
+                torrentId: nil,
+                fileIndex: nil,
+                sizeBytes: UInt64(max(0, f.sizeBytes))
+            )
+        }
+        let startIdx = playlist.firstIndex(where: { $0.title == item.name }) ?? 0
+        activeCinemaRequest = CinemaPlaybackRequest(playlist: playlist, startIndex: startIdx)
+    }
+
+    func instantWatchFromTracker(_ result: TrackerSearchResult) async {
+        guard let client = apiClient else {
+            showToast("Сначала настройте подключение к серверу")
+            return
+        }
+        preparingInstantWatchTitle = result.title
+        defer { preparingInstantWatchTitle = nil }
+
+        do {
+            let created = try await client.addMagnet(uri: result.magnetUri, sequential: true)
+            if !torrents.contains(where: { $0.id == created.id }) {
+                torrents.insert(created, at: 0)
+            }
+
+            var resolved: TorrentDetail?
+            for _ in 0..<50 {
+                if let d = try? await client.getDetail(id: created.id), !d.files.isEmpty {
+                    resolved = d
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+
+            guard let resolved else {
+                showToast("Торрент добавлен — откройте его в «Загрузках», как только появятся пиры")
+                return
+            }
+
+            let mediaFiles = resolved.files.filter(\.isMedia).sorted { $0.length > $1.length }
+            if let target = mediaFiles.first ?? resolved.files.max(by: { $0.length < $1.length }) {
+                openCinemaForTorrent(
+                    torrentId: resolved.id,
+                    torrentName: resolved.name,
+                    files: resolved.files,
+                    clickedFileIndex: target.index
+                )
+            } else {
+                showToast("В раздаче не найдено видеофайлов")
+            }
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func savePlaybackPosition(mediaId: String, seconds: Double) {
+        UserDefaults.standard.set(seconds, forKey: "cinema.pos.\(mediaId)")
+    }
+
+    func loadPlaybackPosition(mediaId: String) -> Double {
+        UserDefaults.standard.double(forKey: "cinema.pos.\(mediaId)")
+    }
+
+    func isVideoFileName(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return ["mp4", "mov", "m4v", "mkv", "avi", "webm", "ts", "m2ts"].contains(ext)
     }
 
     private func wireDownloadCallbacks() {

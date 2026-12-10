@@ -140,10 +140,14 @@ fun LocalFilesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                runCatching {
-                                    context.startActivity(viewModel.downloadManager.openFileIntent(item))
-                                }.onFailure {
-                                    viewModel.showMessage("Нет приложения для открытия этого типа файла")
+                                if (viewModel.isVideoFileName(item.name)) {
+                                    viewModel.openCinemaForLocalFile(item, state.sharedFiles)
+                                } else {
+                                    runCatching {
+                                        context.startActivity(viewModel.downloadManager.openFileIntent(item))
+                                    }.onFailure {
+                                        viewModel.showMessage("Нет приложения для открытия этого типа файла")
+                                    }
                                 }
                             }
                     ) {

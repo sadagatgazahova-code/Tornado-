@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -30,10 +31,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.magflow.android.model.TorrentSummary
 import com.magflow.android.ui.screens.AddMagnetSheet
+import com.magflow.android.ui.screens.CinemaPlayerScreen
 import com.magflow.android.ui.screens.DownloadsScreen
 import com.magflow.android.ui.screens.LocalFilesScreen
 import com.magflow.android.ui.screens.ServerSettingsScreen
 import com.magflow.android.ui.screens.TorrentDetailScreen
+import com.magflow.android.ui.screens.TrackerSearchScreen
 import com.magflow.android.ui.theme.MagFlowTheme
 import com.magflow.android.viewmodel.TorrentViewModel
 
@@ -59,62 +62,80 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                if (selectedDetail != null) {
-                    TorrentDetailScreen(
-                        torrentId = selectedDetail!!.id,
-                        initialSummary = selectedDetail!!,
-                        state = state,
-                        viewModel = viewModel,
-                        onBack = { selectedDetail = null }
-                    )
-                } else {
-                    Scaffold(
-                        snackbarHost = { SnackbarHost(snackbarHostState) },
-                        bottomBar = {
-                            NavigationBar {
-                                NavigationBarItem(
-                                    selected = selectedTab == 0,
-                                    onClick = { selectedTab = 0 },
-                                    icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
-                                    label = { Text("Загрузки") }
-                                )
-                                NavigationBarItem(
-                                    selected = selectedTab == 1,
-                                    onClick = {
-                                        selectedTab = 1
-                                        viewModel.refreshSharedFiles()
-                                    },
-                                    icon = {
-                                        BadgedBox(
-                                            badge = {
-                                                if (state.sharedFiles.isNotEmpty()) {
-                                                    Badge { Text("${state.sharedFiles.size}") }
+                when {
+                    state.activeCinemaRequest != null -> {
+                        CinemaPlayerScreen(
+                            request = state.activeCinemaRequest!!,
+                            onLoadSavedPosition = { id -> viewModel.loadPlaybackPosition(id) },
+                            onSavePosition = { id, pos -> viewModel.savePlaybackPosition(id, pos) },
+                            onClose = { viewModel.closeCinema() }
+                        )
+                    }
+                    selectedDetail != null -> {
+                        TorrentDetailScreen(
+                            torrentId = selectedDetail!!.id,
+                            initialSummary = selectedDetail!!,
+                            state = state,
+                            viewModel = viewModel,
+                            onBack = { selectedDetail = null }
+                        )
+                    }
+                    else -> {
+                        Scaffold(
+                            snackbarHost = { SnackbarHost(snackbarHostState) },
+                            bottomBar = {
+                                NavigationBar {
+                                    NavigationBarItem(
+                                        selected = selectedTab == 0,
+                                        onClick = { selectedTab = 0 },
+                                        icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                                        label = { Text("Загрузки") }
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 1,
+                                        onClick = { selectedTab = 1 },
+                                        icon = { Icon(Icons.Rounded.Movie, contentDescription = null) },
+                                        label = { Text("Кино") }
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 2,
+                                        onClick = {
+                                            selectedTab = 2
+                                            viewModel.refreshSharedFiles()
+                                        },
+                                        icon = {
+                                            BadgedBox(
+                                                badge = {
+                                                    if (state.sharedFiles.isNotEmpty()) {
+                                                        Badge { Text("${state.sharedFiles.size}") }
+                                                    }
                                                 }
+                                            ) {
+                                                Icon(Icons.Rounded.Folder, contentDescription = null)
                                             }
-                                        ) {
-                                            Icon(Icons.Rounded.Folder, contentDescription = null)
-                                        }
-                                    },
-                                    label = { Text("Файлы") }
-                                )
-                                NavigationBarItem(
-                                    selected = selectedTab == 2,
-                                    onClick = { selectedTab = 2 },
-                                    icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
-                                    label = { Text("Сервер") }
-                                )
+                                        },
+                                        label = { Text("Файлы") }
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 3,
+                                        onClick = { selectedTab = 3 },
+                                        icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                                        label = { Text("Сервер") }
+                                    )
+                                }
                             }
-                        }
-                    ) { innerPadding ->
-                        Box(modifier = Modifier.padding(innerPadding)) {
-                            when (selectedTab) {
-                                0 -> DownloadsScreen(
-                                    state = state,
-                                    viewModel = viewModel,
-                                    onOpenDetail = { selectedDetail = it }
-                                )
-                                1 -> LocalFilesScreen(state = state, viewModel = viewModel)
-                                2 -> ServerSettingsScreen(state = state, viewModel = viewModel)
+                        ) { innerPadding ->
+                            Box(modifier = Modifier.padding(innerPadding)) {
+                                when (selectedTab) {
+                                    0 -> DownloadsScreen(
+                                        state = state,
+                                        viewModel = viewModel,
+                                        onOpenDetail = { selectedDetail = it }
+                                    )
+                                    1 -> TrackerSearchScreen(state = state, viewModel = viewModel)
+                                    2 -> LocalFilesScreen(state = state, viewModel = viewModel)
+                                    3 -> ServerSettingsScreen(state = state, viewModel = viewModel)
+                                }
                             }
                         }
                     }

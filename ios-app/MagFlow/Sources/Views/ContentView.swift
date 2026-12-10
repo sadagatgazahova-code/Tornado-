@@ -16,18 +16,24 @@ struct ContentView: View {
                     }
                     .tag(0)
 
+                TrackerSearchView()
+                    .tabItem {
+                        Label("Кино", systemImage: "film.stack.fill")
+                    }
+                    .tag(1)
+
                 LocalFilesView()
                     .tabItem {
                         Label("Файлы", systemImage: "folder.fill")
                     }
                     .badge(store.sharedFiles.count)
-                    .tag(1)
+                    .tag(2)
 
                 ServerSettingsView()
                     .tabItem {
                         Label("Сервер", systemImage: "server.rack")
                     }
-                    .tag(2)
+                    .tag(3)
             }
 
             if let toast = store.toastMessage {
@@ -45,6 +51,14 @@ struct ContentView: View {
         .animation(.spring(duration: 0.25), value: store.toastMessage)
         .sheet(isPresented: $bindableStore.showAddMagnetSheet) {
             AddMagnetSheet(initialMagnet: store.pendingMagnetForSheet)
+        }
+        .fullScreenCover(item: $bindableStore.activeCinemaRequest) { request in
+            CinemaPlayerView(
+                request: request,
+                loadSavedPosition: { id in store.loadPlaybackPosition(mediaId: id) },
+                savePosition: { id, secs in store.savePlaybackPosition(mediaId: id, seconds: secs) },
+                onClose: { store.activeCinemaRequest = nil }
+            )
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
