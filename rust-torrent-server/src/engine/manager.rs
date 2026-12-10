@@ -686,8 +686,10 @@ impl TorrentRuntime {
                 return Err("Torrent paused".to_string());
             }
 
-            // Prepare waiter BEFORE acquiring lock so we can never miss a piece_ready notification
+            // Register & enable waiter BEFORE acquiring lock so we can never miss a piece_ready notification
             let notified = self.piece_ready_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
             {
                 let mut guard = self.inner.write().await;

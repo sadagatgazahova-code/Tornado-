@@ -52,7 +52,7 @@ pub async fn run_peer_session(
 
     runtime.register_peer(addr, remote_hs.peer_id).await;
 
-    let res = run_peer_loop(&mut stream, addr, &runtime, remote_hs, listen_port).await;
+    let res = run_peer_loop(stream, addr, &runtime, remote_hs, listen_port).await;
 
     if let Err(e) = res {
         trace!("Peer {addr} disconnected: {e}");
@@ -60,13 +60,44 @@ pub async fn run_peer_session(
     runtime.unregister_peer(&addr).await;
 }
 
+/// Ensures the background TCP frame reader task is aborted whenever `run_peer_loop` exits.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn run_peer_loop(
-    stream: &mut TcpStream,
+    stream: TcpStream,
     addr: SocketAddr,
     runtime: &Arc<TorrentRuntime>,
     remote_hs: Handshake,
     listen_port: u16,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (mut reader, mut writer) = stream.into_split();
+
+    // Dedicated cancel-safe reader task: `PeerMessage::read_from` performs multiple `read_exact`
+    // calls, so running it in its own task ensures `tokio::select!` wakeups can NEVER drop a
+    // BitTorrent frame mid-read and corrupt the TCP stream framing.
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(64);
+    let _reader_guard = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            match PeerMessage::read_from(&mut reader).await {
+                Ok(msg) => {
+                    if msg_tx.send(Ok(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = msg_tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    }));
+
     // Send BEP 10 Extended Handshake if remote supports extensions
     if remote_hs.supports_extensions() {
         let meta_size = runtime.raw_info_size().await;
@@ -75,7 +106,7 @@ async fn run_peer_loop(
             ext_id: 0,
             payload: ext_payload,
         }
-        .write_to(stream)
+        .write_to(&mut writer)
         .await?;
     }
 
@@ -83,9 +114,9 @@ async fn run_peer_loop(
     let mut sent_bitfield = false;
     if let Some(bf) = runtime.our_bitfield().await {
         if bf.iter().any(|&b| b != 0) {
-            PeerMessage::Bitfield(bf).write_to(stream).await?;
+            PeerMessage::Bitfield(bf).write_to(&mut writer).await?;
         } else if remote_hs.supports_fast() {
-            PeerMessage::HaveNone.write_to(stream).await?;
+            PeerMessage::HaveNone.write_to(&mut writer).await?;
         }
         sent_bitfield = true;
     }
@@ -111,6 +142,16 @@ async fn run_peer_loop(
             break;
         }
 
+        // Register & enable waiters BEFORE checking runtime state so concurrent
+        // `notify_waiters()` calls (from live stream open/advance/metadata) can never be missed.
+        let work_fut = work_notify.notified();
+        tokio::pin!(work_fut);
+        work_fut.as_mut().enable();
+
+        let meta_fut = meta_notify.notified();
+        tokio::pin!(meta_fut);
+        meta_fut.as_mut().enable();
+
         let has_meta = runtime.has_metadata().await;
 
         // Apply any buffered bitfield/haves once metadata arrives
@@ -118,7 +159,7 @@ async fn run_peer_loop(
             if !sent_bitfield {
                 if let Some(bf) = runtime.our_bitfield().await {
                     if bf.iter().any(|&b| b != 0) {
-                        PeerMessage::Bitfield(bf).write_to(stream).await?;
+                        PeerMessage::Bitfield(bf).write_to(&mut writer).await?;
                     }
                 }
                 sent_bitfield = true;
@@ -138,10 +179,10 @@ async fn run_peer_loop(
 
             let needs_work = runtime.needs_any_piece().await;
             if needs_work && !am_interested {
-                PeerMessage::Interested.write_to(stream).await?;
+                PeerMessage::Interested.write_to(&mut writer).await?;
                 am_interested = true;
             } else if !needs_work && am_interested && in_flight.is_empty() {
-                PeerMessage::NotInterested.write_to(stream).await?;
+                PeerMessage::NotInterested.write_to(&mut writer).await?;
                 am_interested = false;
             }
 
@@ -158,7 +199,7 @@ async fn run_peer_loop(
                             begin: req.begin,
                             length: req.length,
                         }
-                        .write_to(stream)
+                        .write_to(&mut writer)
                         .await?;
                         in_flight.insert(req);
                     }
@@ -176,7 +217,7 @@ async fn run_peer_loop(
                         ext_id,
                         payload: req.encode(),
                     }
-                    .write_to(stream)
+                    .write_to(&mut writer)
                     .await?;
                     requested_meta_pieces.insert(piece_idx);
                 }
@@ -185,12 +226,12 @@ async fn run_peer_loop(
 
         // Periodic KeepAlive every 60s to keep warm peer sockets alive during zero-disk idle
         if last_keepalive.elapsed() >= Duration::from_secs(60) {
-            PeerMessage::KeepAlive.write_to(stream).await?;
+            PeerMessage::KeepAlive.write_to(&mut writer).await?;
             last_keepalive = Instant::now();
         }
 
-        // Wait for next incoming message, on-demand stream wake, metadata arrival, or pause/stop
-        let work_fut = work_notify.notified();
+        // Wait for next incoming message (cancel-safe mpsc recv!), on-demand stream wake,
+        // metadata arrival, or pause/stop.
         let msg = tokio::select! {
             _ = pause_rx.changed() => {
                 if runtime.is_stopped_or_paused() {
@@ -198,22 +239,26 @@ async fn run_peer_loop(
                 }
                 continue;
             }
-            _ = meta_notify.notified(), if !sent_bitfield => {
+            _ = meta_fut, if !sent_bitfield => {
                 continue;
             }
             _ = work_fut, if has_meta => {
                 continue;
             }
-            read_res = timeout(READ_TIMEOUT, PeerMessage::read_from(stream)) => {
+            read_res = timeout(READ_TIMEOUT, msg_rx.recv()) => {
                 match read_res {
-                    Ok(Ok(m)) => m,
-                    Ok(Err(e)) => {
+                    Ok(Some(Ok(m))) => m,
+                    Ok(Some(Err(e))) => {
                         release_all_in_flight(runtime, &mut in_flight).await;
                         return Err(Box::new(e));
                     }
+                    Ok(None) => {
+                        release_all_in_flight(runtime, &mut in_flight).await;
+                        return Ok(());
+                    }
                     Err(_) => {
                         release_all_in_flight(runtime, &mut in_flight).await;
-                        PeerMessage::KeepAlive.write_to(stream).await?;
+                        PeerMessage::KeepAlive.write_to(&mut writer).await?;
                         last_keepalive = Instant::now();
                         continue;
                     }
@@ -232,7 +277,7 @@ async fn run_peer_loop(
             }
             PeerMessage::Interested => {
                 peer_interested = true;
-                PeerMessage::Unchoke.write_to(stream).await?;
+                PeerMessage::Unchoke.write_to(&mut writer).await?;
             }
             PeerMessage::NotInterested => {
                 peer_interested = false;
@@ -282,7 +327,7 @@ async fn run_peer_loop(
                     if let Some(block) = runtime.read_verified_slice(index as usize, begin, length).await {
                         let len = block.len() as u64;
                         PeerMessage::Piece { index, begin, block }
-                            .write_to(stream)
+                            .write_to(&mut writer)
                             .await?;
                         runtime.record_uploaded(addr, len).await;
                     }
@@ -347,7 +392,7 @@ async fn run_peer_loop(
                                             ext_id: remote_id,
                                             payload: resp.encode(),
                                         }
-                                        .write_to(stream)
+                                        .write_to(&mut writer)
                                         .await?;
                                     } else {
                                         let rej = MetadataMessage::Reject { piece };
@@ -355,7 +400,7 @@ async fn run_peer_loop(
                                             ext_id: remote_id,
                                             payload: rej.encode(),
                                         }
-                                        .write_to(stream)
+                                        .write_to(&mut writer)
                                         .await?;
                                     }
                                 }
