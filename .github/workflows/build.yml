@@ -38,8 +38,29 @@ jobs:
       - name: Run protocol & integration tests
         run: cargo test -- --nocapture
 
-      - name: Build static release binary (zero GLIBC dependency)
+      - name: Build static release binary (non-PIE musl, zero GLIBC dependency)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C relocation-model=static -C target-feature=+crt-static"
         run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Smoke-test static musl binary (verify no segfault & live /api/health)
+        run: |
+          BIN="target/x86_64-unknown-linux-musl/release/magflow-server"
+          file "$BIN"
+          "$BIN" --version
+          MAGFLOW_WORKERS=2 "$BIN" serve --bind 127.0.0.1:18080 --no-dht > /tmp/magflow-smoke.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/api/health | grep -q '"status":"ok"'; then
+              echo "Static musl binary smoke test PASSED!"
+              exit 0
+            fi
+            sleep 0.2
+          done
+          cat /tmp/magflow-smoke.log
+          exit 1
 
       - name: Upload Rust server binary
         uses: actions/upload-artifact@v4
