@@ -3,6 +3,8 @@ package com.magflow.android.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -20,14 +22,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -40,6 +47,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -83,6 +91,7 @@ fun TorrentDetailScreen(
     val context = LocalContext.current
     var detail by remember { mutableStateOf<TorrentDetail?>(null) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showTrackersDialog by remember { mutableStateOf(false) }
 
     val liveSummary = state.torrents.firstOrNull { it.id == torrentId } ?: initialSummary
 
@@ -112,7 +121,7 @@ fun TorrentDetailScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Main Status & Action Card
+            // Main Status & Quick Actions Card
             item {
                 Card(shape = RoundedCornerShape(18.dp)) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -124,47 +133,76 @@ fun TorrentDetailScreen(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                "${(liveSummary.progress * 100).toInt()}%",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
+                                "RAM: ${Formatters.bytes(liveSummary.ramCacheUsedBytes)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF16A34A)
                             )
                         }
 
-                        LinearProgressIndicator(
-                            progress = { liveSummary.progress.toFloat().coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(8.dp)
-                                .clip(RoundedCornerShape(4.dp)),
-                            color = if (liveSummary.isReadyForPhone) Color(0xFF16A34A) else MaterialTheme.colorScheme.primary
-                        )
-
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            MetricBox("Скачано", Formatters.bytes(liveSummary.downloadedBytes))
                             MetricBox("Размер", Formatters.bytes(liveSummary.totalBytes))
                             MetricBox("Скорость", Formatters.speed(liveSummary.downloadBps))
-                            MetricBox("Осталось", Formatters.eta(liveSummary.etaSecs))
+                            MetricBox("Потоки", "${liveSummary.activeStreams}")
+                            MetricBox("Пиры", "${liveSummary.activePeers}/${liveSummary.knownPeers}")
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
                                 onClick = { viewModel.togglePause(liveSummary) },
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Icon(if (liveSummary.status == "paused") Icons.Rounded.PlayArrow else Icons.Rounded.Pause, null)
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (liveSummary.status == "paused") "Продолжить" else "Пауза")
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (liveSummary.status == "paused") "Пуск" else "Пауза")
                             }
 
                             Button(
-                                onClick = { viewModel.downloadArchiveToPhone(torrentId, liveSummary.name) },
-                                enabled = detail?.files?.any { it.readyForPhone } == true,
+                                onClick = {
+                                    val files = detail?.files ?: emptyList()
+                                    if (files.isNotEmpty()) {
+                                        viewModel.downloadSelectedFilesToPhone(torrentId, files)
+                                    } else {
+                                        viewModel.pullTorrentToPhone(torrentId)
+                                    }
+                                },
+                                enabled = detail?.files?.isNotEmpty() == true,
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A)),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Icon(Icons.Rounded.Archive, null)
-                                Spacer(Modifier.width(6.dp))
-                                Text("Всё (.zip)")
+                                Icon(Icons.Rounded.Download, null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Выбранные")
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            FilledTonalButton(
+                                onClick = { viewModel.downloadArchiveToPhone(torrentId, liveSummary.name) },
+                                enabled = detail?.files?.isNotEmpty() == true,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.Archive, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Поток .zip")
+                            }
+
+                            FilledTonalButton(
+                                onClick = {
+                                    val url = viewModel.playlistUrlForTorrent(torrentId)
+                                    if (url != null) {
+                                        openMediaStream(context, url, "audio/x-mpegurl") {
+                                            copyToClipboard(context, "M3U", url)
+                                            viewModel.showMessage("Ссылка M3U-плейлиста скопирована (откройте в VLC/MX)")
+                                        }
+                                    }
+                                },
+                                enabled = detail?.files?.isNotEmpty() == true,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.PlaylistPlay, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Плейлист M3U")
                             }
                         }
                     }
@@ -178,7 +216,7 @@ fun TorrentDetailScreen(
                     Card(shape = RoundedCornerShape(16.dp)) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Text(
-                                "Карта частей (${d.verifiedPieces}/${d.pieceCount})",
+                                "Карта частей в RAM (${d.verifiedPieces}/${d.pieceCount})",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -187,7 +225,7 @@ fun TorrentDetailScreen(
                                 states = d.pieceStates,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(26.dp)
+                                    .height(24.dp)
                                     .clip(RoundedCornerShape(6.dp))
                             )
                         }
@@ -199,7 +237,7 @@ fun TorrentDetailScreen(
             if (d != null && d.files.isNotEmpty()) {
                 item {
                     Text(
-                        "Файлы (${d.files.size})",
+                        "Файлы (${d.files.size}) — мгновенно без скачивания на сервер",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -219,22 +257,41 @@ fun TorrentDetailScreen(
                                 }
                             }
                         },
-                        onDownload = { viewModel.downloadFileToPhone(torrentId, file) }
+                        onDownload = { viewModel.downloadFileToPhone(torrentId, file) },
+                        onStream = {
+                            val url = viewModel.streamUrlForFile(torrentId, file.index)
+                            if (url != null) {
+                                val mime = guessStreamMime(file.name)
+                                openMediaStream(context, url, mime) {
+                                    copyToClipboard(context, "Stream URL", url)
+                                    viewModel.showMessage("Плеер не найден — ссылка потока скопирована")
+                                }
+                            }
+                        },
+                        onCopyLink = {
+                            val url = viewModel.streamUrlForFile(torrentId, file.index)
+                            if (url != null) {
+                                copyToClipboard(context, "Direct Stream URL", url)
+                                viewModel.showMessage("Прямая ссылка скопирована (для VLC / браузера)")
+                            }
+                        }
                     )
                 }
             }
 
-            // Controls & Diagnostics
+            // Swarm Boosters, RAM Control & Diagnostics
             if (d != null) {
                 item {
                     Card(shape = RoundedCornerShape(16.dp)) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Управление релеем и роем", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("Последовательная загрузка", style = MaterialTheme.typography.bodyMedium)
+                                Text("Последовательный режим", style = MaterialTheme.typography.bodyMedium)
                                 Switch(
                                     checked = d.sequential,
                                     onCheckedChange = { seq ->
@@ -246,16 +303,35 @@ fun TorrentDetailScreen(
                             }
 
                             Text(
-                                "Пиры: ${d.peers.size} активных • Трекеры: ${d.trackers.size}",
+                                "Пиры: ${d.peers.size} активных • Трекеры: ${d.trackers.size} • RAM: ${Formatters.bytes(d.ramCacheUsedBytes)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 OutlinedButton(
+                                    onClick = { viewModel.reannounce(torrentId) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Трекеры")
+                                }
+
+                                OutlinedButton(
+                                    onClick = { showTrackersDialog = true },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Трекер/пир")
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
                                     onClick = {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("Magnet", d.magnetUri))
+                                        copyToClipboard(context, "Magnet", d.magnetUri)
                                         viewModel.showMessage("Magnet-ссылка скопирована")
                                     },
                                     modifier = Modifier.weight(1f)
@@ -266,12 +342,12 @@ fun TorrentDetailScreen(
                                 }
 
                                 OutlinedButton(
-                                    onClick = { viewModel.recheck(torrentId) },
+                                    onClick = { viewModel.purgeCache(torrentId) },
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Icon(Icons.Rounded.VerifiedUser, null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.CleaningServices, null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("SHA-1")
+                                    Text("Очистить RAM")
                                 }
                             }
 
@@ -282,7 +358,7 @@ fun TorrentDetailScreen(
                             ) {
                                 Icon(Icons.Rounded.Delete, null)
                                 Spacer(Modifier.width(6.dp))
-                                Text("Удалить торрент с сервера")
+                                Text("Удалить из релея")
                             }
                         }
                     }
@@ -291,35 +367,65 @@ fun TorrentDetailScreen(
         }
     }
 
+    if (showTrackersDialog) {
+        var inputText by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showTrackersDialog = false },
+            title = { Text("Добавить трекеры или пиры") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Вставьте по одному на строку URL трекера (udp://... или http://...) или адрес пира (IP:PORT):",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = { inputText = it },
+                        placeholder = { Text("udp://tracker.opentrackr.org:1337/announce\n1.2.3.4:6881") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.addTrackersOrPeers(torrentId, inputText) {
+                            showTrackersDialog = false
+                        }
+                    },
+                    enabled = inputText.isNotBlank()
+                ) {
+                    Text("Добавить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTrackersDialog = false }) { Text("Отмена") }
+            }
+        )
+    }
+
     if (showDeleteDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             title = { Text("Удалить торрент?") },
-            text = { Text("Вы можете удалить торрент вместе со скачанными файлами на сервере или оставить файлы на диске.") },
+            text = { Text("Торрент будет удалён из оперативной памяти релея (файлы на сервере не хранятся).") },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        viewModel.deleteTorrent(torrentId, deleteFilesOnServer = true)
+                        viewModel.deleteTorrent(torrentId, deleteFilesOnServer = false)
                         showDeleteDialog = false
                         onBack()
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
                 ) {
-                    Text("Удалить с файлами")
+                    Text("Удалить")
                 }
             },
             dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        viewModel.deleteTorrent(torrentId, deleteFilesOnServer = false)
-                        showDeleteDialog = false
-                        onBack()
-                    }) {
-                        Text("Только из списка")
-                    }
-                    TextButton(onClick = { showDeleteDialog = false }) {
-                        Text("Отмена")
-                    }
+                TextButton(onClick = { showDeleteDialog = false }) {
+                    Text("Отмена")
                 }
             }
         )
@@ -331,35 +437,65 @@ private fun FileTransferCard(
     file: TorrentFileInfo,
     transfer: LocalTransfer?,
     onToggleSelect: () -> Unit,
-    onDownload: () -> Unit
+    onDownload: () -> Unit,
+    onStream: () -> Unit,
+    onCopyLink: () -> Unit
 ) {
     Card(shape = RoundedCornerShape(14.dp)) {
-        Column(modifier = Modifier.padding(10.dp)) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = file.selected, onCheckedChange = { onToggleSelect() })
                 Column(modifier = Modifier.weight(1f)) {
                     Text(file.name, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(
-                        "${Formatters.bytes(file.length)} • ${(file.progress * 100).toInt()}% на сервере",
+                        Formatters.bytes(file.length),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Spacer(Modifier.width(8.dp))
+                IconButton(onClick = onCopyLink, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Rounded.Link, contentDescription = "Скопировать ссылку", modifier = Modifier.size(18.dp))
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (file.isMedia) {
+                    OutlinedButton(
+                        onClick = onStream,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.LiveTv, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Смотреть", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+
                 when (transfer?.state) {
                     TransferState.DOWNLOADING -> {
-                        Column(horizontalAlignment = Alignment.End) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                "${(transfer.progress * 100).toInt()}%",
+                                "${(transfer.progress * 100).toInt()}% • ${Formatters.speed(transfer.speedBps)}",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color(0xFF16A34A),
                                 fontWeight = FontWeight.Bold
                             )
-                            Text(Formatters.speed(transfer.speedBps), style = MaterialTheme.typography.labelSmall)
                         }
                     }
                     TransferState.COMPLETED -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Icon(Icons.Rounded.CheckCircle, null, tint = Color(0xFF16A34A), modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("В Загрузках", style = MaterialTheme.typography.labelSmall, color = Color(0xFF16A34A))
@@ -368,8 +504,9 @@ private fun FileTransferCard(
                     else -> {
                         FilledTonalButton(
                             onClick = onDownload,
-                            enabled = file.readyForPhone,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            enabled = file.length > 0,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
@@ -378,8 +515,8 @@ private fun FileTransferCard(
                     }
                 }
             }
+
             if (transfer?.state == TransferState.DOWNLOADING) {
-                Spacer(Modifier.height(6.dp))
                 LinearProgressIndicator(
                     progress = { transfer.progress },
                     modifier = Modifier
@@ -390,6 +527,31 @@ private fun FileTransferCard(
                 )
             }
         }
+    }
+}
+
+private fun openMediaStream(context: Context, url: String, mimeType: String, onFallback: () -> Unit) {
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(Uri.parse(url), mimeType)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(Intent.createChooser(intent, "Открыть поток в плеере").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (_: Exception) {
+        onFallback()
+    }
+}
+
+private fun copyToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+private fun guessStreamMime(name: String): String {
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return when (ext) {
+        "mp3", "m4a", "flac", "aac", "wav", "ogg", "opus" -> "audio/*"
+        else -> "video/*"
     }
 }
 

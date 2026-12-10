@@ -8,7 +8,7 @@ struct AddMagnetSheet: View {
 
     @State private var magnetURI: String
     @State private var sequential: Bool = true
-    @State private var autoPullToPhone: Bool = true
+    @State private var autoPullToPhone: Bool = false
     @State private var showFileImporter = false
     @State private var isSubmitting = false
     @State private var errorMessage: String?
@@ -63,15 +63,15 @@ struct AddMagnetSheet: View {
                         Label("Имя: \(name)", systemImage: "checkmark.seal.fill")
                             .foregroundStyle(.green)
                     } else {
-                        Text("Сервер мгновенно получит метаданные через DHT/BEP 9 и скачает файлы на максимальной скорости канала.")
+                        Text("Режим Zero-Disk: сервер получает только метаданные в RAM (0 Б на диске) и сразу отдаёт файлы или видеопоток напрямую на iPhone.")
                     }
                 }
 
-                Section("Параметры загрузки") {
+                Section("Параметры релея") {
                     Toggle(isOn: $autoPullToPhone) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Авто-сохранение в «Файлы» iPhone")
-                            Text("Сразу передать файл в общую папку после скачивания сервером")
+                            Text("Сразу скачать в «Файлы» iPhone")
+                            Text("Автоматически начать прямую загрузку после получения метаданных")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -79,8 +79,8 @@ struct AddMagnetSheet: View {
 
                     Toggle(isOn: $sequential) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Последовательная загрузка")
-                            Text("Скачивать части по порядку — первые файлы готовы быстрее")
+                            Text("Последовательный режим")
+                            Text("Оптимально для онлайн-просмотра видео и быстрой перемотки")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

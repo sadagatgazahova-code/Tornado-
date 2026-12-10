@@ -1,6 +1,11 @@
 import SwiftUI
 import UIKit
 
+private struct StreamPlayTarget: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
 struct TorrentDetailView: View {
     @Environment(TorrentStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -10,6 +15,9 @@ struct TorrentDetailView: View {
 
     @State private var detail: TorrentDetail?
     @State private var showDeleteConfirm = false
+    @State private var showAddTrackers = false
+    @State private var trackerInput = ""
+    @State private var activeStreamTarget: StreamPlayTarget?
 
     private var summary: TorrentSummary {
         store.torrents.first(where: { $0.id == torrentId }) ?? initialSummary
@@ -17,7 +25,7 @@ struct TorrentDetailView: View {
 
     var body: some View {
         List {
-            // Top Status & Progress Card
+            // Top Zero-Disk Relay Status & Quick Actions Card
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
@@ -28,23 +36,21 @@ struct TorrentDetailView: View {
                             .background(.blue.opacity(0.12), in: Capsule())
                             .foregroundStyle(.blue)
                         Spacer()
-                        Text("\(Int(summary.progress * 100))%")
-                            .font(.headline.monospacedDigit())
+                        Text("RAM: \(Formatters.bytes(summary.ramCacheUsedBytes))")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.green)
                     }
 
-                    ProgressView(value: summary.progress)
-                        .tint(summary.isReadyForPhone ? .green : .blue)
-
                     HStack(spacing: 16) {
-                        MetricColumn(title: "Скачано", value: Formatters.bytes(summary.downloadedBytes))
                         MetricColumn(title: "Размер", value: Formatters.bytes(summary.totalBytes))
                         MetricColumn(title: "Скорость", value: Formatters.speed(summary.downloadBps))
-                        MetricColumn(title: "Осталось", value: Formatters.eta(summary.etaSecs))
+                        MetricColumn(title: "Потоки", value: "\(summary.activeStreams)")
+                        MetricColumn(title: "Пиры", value: "\(summary.activePeers)/\(summary.knownPeers)")
                     }
                 }
                 .padding(.vertical, 4)
 
-                // Quick action buttons
+                // Quick Action Row 1: Pause / Download Selected
                 HStack(spacing: 10) {
                     Button {
                         Task {
@@ -53,7 +59,7 @@ struct TorrentDetailView: View {
                         }
                     } label: {
                         Label(
-                            summary.status == .paused ? "Продолжить" : "Пауза",
+                            summary.status == .paused ? "Пуск" : "Пауза",
                             systemImage: summary.status == .paused ? "play.fill" : "pause.fill"
                         )
                         .frame(maxWidth: .infinity)
@@ -61,45 +67,91 @@ struct TorrentDetailView: View {
                     .buttonStyle(.bordered)
 
                     Button {
-                        store.downloadArchiveToPhone(torrentId: torrentId, torrentName: summary.name)
+                        if let files = detail?.files, !files.isEmpty {
+                            store.downloadSelectedFilesToPhone(torrentId: torrentId, files: files)
+                        } else {
+                            Task { await store.pullTorrentToPhone(torrentId: torrentId) }
+                        }
                     } label: {
-                        Label("Всё (.zip)", systemImage: "arrow.down.to.line")
+                        Label("Выбранные", systemImage: "arrow.down.circle.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
-                    .disabled(detail?.files.contains(where: { $0.readyForIphone }) != true)
+                    .disabled(detail?.files.isEmpty != false)
+                }
+
+                // Quick Action Row 2: Streaming ZIP + M3U Playlist
+                HStack(spacing: 10) {
+                    Button {
+                        store.downloadArchiveToPhone(torrentId: torrentId, torrentName: summary.name)
+                    } label: {
+                        Label("Поток .zip", systemImage: "archivebox")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(detail?.files.isEmpty != false)
+
+                    Button {
+                        if let m3u = store.playlistURL(torrentId: torrentId) {
+                            UIPasteboard.general.string = m3u.absoluteString
+                            store.showToast("Ссылка M3U скопирована (VLC / Infuse)")
+                            UIApplication.shared.open(m3u)
+                        }
+                    } label: {
+                        Label("Плейлист M3U", systemImage: "music.note.list")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(detail?.files.isEmpty != false)
                 }
             }
 
             // Piece Map Visualization
             if let detail, !detail.pieceStates.isEmpty {
-                Section("Карта частей (\(detail.verifiedPieces)/\(detail.pieceCount))") {
+                Section("Карта частей в RAM (\(detail.verifiedPieces)/\(detail.pieceCount))") {
                     PieceMapCanvas(states: detail.pieceStates)
-                        .frame(height: 28)
+                        .frame(height: 24)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
             }
 
-            // Files List with selective download & direct transfer to iPhone Files
+            // Files List: Instant Zero-Disk Stream & Direct Download
             if let detail, !detail.files.isEmpty {
-                Section("Файлы (\(detail.files.count))") {
+                Section("Файлы (\(detail.files.count)) — сразу на iPhone без диска сервера") {
                     ForEach(detail.files) { file in
                         FileTransferRow(
                             torrentId: torrentId,
                             file: file,
                             transfer: store.transfers["\(torrentId):\(file.index)"],
                             onToggleSelect: { toggleFileSelection(fileIndex: file.index) },
-                            onDownloadToPhone: { store.downloadFileToPhone(torrentId: torrentId, file: file) }
+                            onDownloadToPhone: { store.downloadFileToPhone(torrentId: torrentId, file: file) },
+                            onStreamBuiltIn: {
+                                if let url = store.streamURL(torrentId: torrentId, fileIndex: file.index) {
+                                    activeStreamTarget = StreamPlayTarget(url: url)
+                                }
+                            },
+                            onOpenInVLC: {
+                                openInExternalPlayer(schemePrefix: "vlc-x-callback://x-callback-url/stream?url=", fileIndex: file.index)
+                            },
+                            onOpenInInfuse: {
+                                openInExternalPlayer(schemePrefix: "infuse://x-callback-url/play?url=", fileIndex: file.index)
+                            },
+                            onCopyLink: {
+                                if let url = store.streamURL(torrentId: torrentId, fileIndex: file.index) {
+                                    UIPasteboard.general.string = url.absoluteString
+                                    store.showToast("Прямая ссылка потока скопирована")
+                                }
+                            }
                         )
                     }
                 }
             }
 
-            // Peers & Trackers Info
+            // Swarm & RAM Relay Power Controls
             if let detail {
-                Section("Сеть (DHT / Трекеры / Пиры)") {
-                    Toggle("Последовательная загрузка", isOn: Binding(
+                Section("Управление релеем и роем") {
+                    Toggle("Последовательный режим", isOn: Binding(
                         get: { detail.sequential },
                         set: { newVal in
                             Task {
@@ -113,6 +165,30 @@ struct TorrentDetailView: View {
                             }
                         }
                     ))
+
+                    Button {
+                        Task {
+                            await store.reannounce(id: torrentId)
+                            await reloadDetail()
+                        }
+                    } label: {
+                        Label("Обновить трекеры и DHT", systemImage: "arrow.triangle.2.circlepath")
+                    }
+
+                    Button {
+                        showAddTrackers = true
+                    } label: {
+                        Label("Добавить трекер или пир", systemImage: "plus.circle")
+                    }
+
+                    Button {
+                        Task {
+                            await store.purgeCache(id: torrentId)
+                            await reloadDetail()
+                        }
+                    } label: {
+                        Label("Очистить RAM-кэш (\(Formatters.bytes(detail.ramCacheUsedBytes)))", systemImage: "memorychip")
+                    }
 
                     DisclosureGroup("Активные пиры (\(detail.peers.count))") {
                         if detail.peers.isEmpty {
@@ -156,20 +232,10 @@ struct TorrentDetailView: View {
                         Label("Скопировать Magnet-ссылку", systemImage: "doc.on.doc")
                     }
 
-                    Button {
-                        Task {
-                            try? await store.apiClient?.recheck(id: torrentId)
-                            store.showToast("Запущена проверка хэша")
-                            await reloadDetail()
-                        }
-                    } label: {
-                        Label("Перепроверить SHA-1 хэш", systemImage: "checkmark.shield")
-                    }
-
                     Button(role: .destructive) {
                         showDeleteConfirm = true
                     } label: {
-                        Label("Удалить с сервера", systemImage: "trash")
+                        Label("Удалить из релея", systemImage: "trash")
                     }
                 }
             }
@@ -182,20 +248,64 @@ struct TorrentDetailView: View {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
         }
-        .confirmationDialog("Удалить торрент?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
-            Button("Удалить и стереть файлы на сервере", role: .destructive) {
-                Task {
-                    await store.deleteTorrent(id: torrentId, deleteFilesOnServer: true)
-                    dismiss()
+        .fullScreenCover(item: $activeStreamTarget) { target in
+            LiveStreamPlayerSheet(url: target.url)
+                .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showAddTrackers) {
+            NavigationStack {
+                Form {
+                    Section("Трекеры (udp:// / http://) или пиры (IP:PORT)") {
+                        TextEditor(text: $trackerInput)
+                            .frame(minHeight: 140)
+                            .font(.footnote.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                }
+                .navigationTitle("Добавить трекер / пир")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Отмена") { showAddTrackers = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Добавить") {
+                            let text = trackerInput
+                            trackerInput = ""
+                            showAddTrackers = false
+                            Task {
+                                await store.addTrackersOrPeers(id: torrentId, rawText: text)
+                                await reloadDetail()
+                            }
+                        }
+                        .disabled(trackerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
             }
-            Button("Удалить только из списка") {
+        }
+        .confirmationDialog("Удалить торрент из релея?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+            Button("Удалить", role: .destructive) {
                 Task {
                     await store.deleteTorrent(id: torrentId, deleteFilesOnServer: false)
                     dismiss()
                 }
             }
             Button("Отмена", role: .cancel) {}
+        }
+    }
+
+    private func openInExternalPlayer(schemePrefix: String, fileIndex: Int) {
+        guard let streamURL = store.streamURL(torrentId: torrentId, fileIndex: fileIndex),
+              let encoded = streamURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let deepLink = URL(string: "\(schemePrefix)\(encoded)") else { return }
+        UIApplication.shared.open(deepLink) { ok in
+            if !ok {
+                UIPasteboard.general.string = streamURL.absoluteString
+                Task { @MainActor in
+                    store.showToast("Плеер не установлен — прямая ссылка скопирована")
+                }
+            }
         }
     }
 
@@ -235,9 +345,13 @@ private struct FileTransferRow: View {
     let transfer: LocalTransfer?
     let onToggleSelect: () -> Void
     let onDownloadToPhone: () -> Void
+    let onStreamBuiltIn: () -> Void
+    let onOpenInVLC: () -> Void
+    let onOpenInInfuse: () -> Void
+    let onCopyLink: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Button(action: onToggleSelect) {
                     Image(systemName: file.selected ? "checkmark.circle.fill" : "circle")
@@ -249,15 +363,48 @@ private struct FileTransferRow: View {
                     Text(file.name)
                         .font(.subheadline)
                         .lineLimit(2)
-                    Text("\(Formatters.bytes(file.length)) • \(Int(file.progress * 100))% на сервере")
+                    Text(Formatters.bytes(file.length))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
+                Button(action: onCopyLink) {
+                    Image(systemName: "link")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 8) {
+                if file.isMedia {
+                    Menu {
+                        Button("Встроенный плеер (AVPlayer)", systemImage: "play.rectangle.fill") {
+                            onStreamBuiltIn()
+                        }
+                        Button("Открыть в VLC", systemImage: "play.tv") {
+                            onOpenInVLC()
+                        }
+                        Button("Открыть в Infuse", systemImage: "film") {
+                            onOpenInInfuse()
+                        }
+                        Button("Скопировать ссылку потока", systemImage: "doc.on.doc") {
+                            onCopyLink()
+                        }
+                    } label: {
+                        Label("Смотреть", systemImage: "play.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.indigo)
+                    .controlSize(.small)
+                }
+
+                Spacer()
+
                 if let transfer, transfer.state == .downloading {
-                    VStack(alignment: .trailing, spacing: 2) {
+                    HStack(spacing: 6) {
                         Text("\(Int(transfer.progress * 100))%")
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.green)
@@ -277,7 +424,7 @@ private struct FileTransferRow: View {
                     .buttonStyle(.bordered)
                     .tint(.blue)
                     .controlSize(.small)
-                    .disabled(!file.readyForIphone)
+                    .disabled(file.length == 0)
                 }
             }
 

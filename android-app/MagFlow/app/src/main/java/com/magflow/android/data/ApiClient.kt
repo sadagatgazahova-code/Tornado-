@@ -1,6 +1,9 @@
 package com.magflow.android.data
 
 import com.magflow.android.model.AddMagnetRequest
+import com.magflow.android.model.AddTrackersRequest
+import com.magflow.android.model.AddTrackersResponse
+import com.magflow.android.model.PurgeCacheResponse
 import com.magflow.android.model.ServerHealth
 import com.magflow.android.model.ServerSettings
 import com.magflow.android.model.TorrentCreatedResponse
@@ -136,6 +139,38 @@ class ApiClient(
                 .build()
         )
 
+    suspend fun reannounce(id: String) =
+        executeVoid(
+            Request.Builder()
+                .url("$baseUrl/api/torrents/$id/reannounce")
+                .withAuth()
+                .post("".toRequestBody(null))
+                .build()
+        )
+
+    suspend fun purgeCache(id: String): PurgeCacheResponse =
+        executeJson(
+            Request.Builder()
+                .url("$baseUrl/api/torrents/$id/purge-cache")
+                .withAuth()
+                .post("".toRequestBody(null))
+                .build()
+        )
+
+    suspend fun addTrackersOrPeers(
+        id: String,
+        trackers: List<String>,
+        peers: List<String>
+    ): AddTrackersResponse {
+        val payload = json.encodeToString(AddTrackersRequest(trackers, peers))
+        val req = Request.Builder()
+            .url("$baseUrl/api/torrents/$id/trackers")
+            .withAuth()
+            .post(payload.toRequestBody(jsonMedia))
+            .build()
+        return executeJson(req)
+    }
+
     suspend fun updateTorrentSettings(
         id: String,
         sequential: Boolean? = null,
@@ -174,6 +209,16 @@ class ApiClient(
 
     fun fileDownloadUrl(torrentId: String, fileIndex: Int): String =
         appendToken("$baseUrl/api/torrents/$torrentId/files/$fileIndex/download")
+
+    fun streamFileUrl(torrentId: String, fileIndex: Int): String {
+        val base = "$baseUrl/api/torrents/$torrentId/files/$fileIndex/download?inline=1"
+        if (token.isBlank()) return base
+        val encoded = URLEncoder.encode(token, "UTF-8")
+        return "$base&token=$encoded"
+    }
+
+    fun playlistM3uUrl(torrentId: String): String =
+        appendToken("$baseUrl/api/torrents/$torrentId/playlist.m3u")
 
     fun archiveDownloadUrl(torrentId: String): String =
         appendToken("$baseUrl/api/torrents/$torrentId/archive")

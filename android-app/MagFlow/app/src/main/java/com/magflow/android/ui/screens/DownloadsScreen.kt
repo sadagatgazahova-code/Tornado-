@@ -26,14 +26,18 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -67,8 +71,15 @@ import kotlinx.coroutines.launch
 
 private enum class TorrentFilter(val label: String) {
     ALL("Все"),
-    ACTIVE("Активные"),
+    STREAMING("Потоки"),
     READY("Готовые")
+}
+
+private enum class TorrentSort(val label: String) {
+    DATE("Новые"),
+    SIZE("По размеру"),
+    SPEED("По скорости"),
+    NAME("По имени")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -80,25 +91,57 @@ fun DownloadsScreen(
 ) {
     var search by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(TorrentFilter.ALL) }
+    var sort by remember { mutableStateOf(TorrentSort.DATE) }
+    var showSortMenu by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    val filtered = remember(state.torrents, search, filter) {
-        state.torrents.filter { t ->
+    val filtered = remember(state.torrents, search, filter, sort) {
+        val base = state.torrents.filter { t ->
             val matchSearch = search.isBlank() || t.name.contains(search, ignoreCase = true)
             val matchFilter = when (filter) {
                 TorrentFilter.ALL -> true
-                TorrentFilter.ACTIVE -> t.status in listOf("downloading", "fetching_metadata", "checking")
+                TorrentFilter.STREAMING -> t.activeStreams > 0 || t.status in listOf("streaming", "downloading", "fetching_metadata")
                 TorrentFilter.READY -> t.isReadyForPhone
             }
             matchSearch && matchFilter
+        }
+        when (sort) {
+            TorrentSort.DATE -> base.sortedByDescending { it.addedAt }
+            TorrentSort.SIZE -> base.sortedByDescending { it.totalBytes }
+            TorrentSort.SPEED -> base.sortedByDescending { it.downloadBps }
+            TorrentSort.NAME -> base.sortedBy { it.name.lowercase() }
         }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Загрузки", fontWeight = FontWeight.SemiBold) },
+                title = { Text("MagFlow Relay", fontWeight = FontWeight.SemiBold) },
                 actions = {
+                    Box {
+                        IconButton(onClick = { showSortMenu = true }) {
+                            Icon(Icons.Rounded.SwapVert, contentDescription = "Сортировка")
+                        }
+                        DropdownMenu(
+                            expanded = showSortMenu,
+                            onDismissRequest = { showSortMenu = false }
+                        ) {
+                            TorrentSort.entries.forEach { opt ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            opt.label,
+                                            fontWeight = if (sort == opt) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        sort = opt
+                                        showSortMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
                     IconButton(onClick = { scope.launch { viewModel.refreshAll() } }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
                     }
@@ -118,46 +161,75 @@ fun DownloadsScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Live Server Connection & Aggregate Speed Card
+            // Live Zero-Disk Server Connection & RAM Relay Telemetry Card
             item {
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .clip(CircleShape)
-                                .background(if (state.isConnected) Color(0xFF16A34A) else Color(0xFFEA580C))
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (state.isConnected) (state.activeProfile?.name ?: "Подключено") else "Нет связи",
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Icon(Icons.Rounded.ArrowDownward, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                        Text(
-                            text = Formatters.speed(state.totalDownloadBps),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Icon(Icons.Rounded.ArrowUpward, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(
-                            text = Formatters.speed(state.totalUploadBps),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(if (state.isConnected) Color(0xFF16A34A) else Color(0xFFEA580C))
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (state.isConnected) (state.activeProfile?.name ?: "Подключено") else "Нет связи",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(Icons.Rounded.ArrowDownward, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                            Text(
+                                text = Formatters.speed(state.totalDownloadBps),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Icon(Icons.Rounded.ArrowUpward, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                text = Formatters.speed(state.totalUploadBps),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (state.isConnected) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        Icons.Rounded.Memory,
+                                        null,
+                                        modifier = Modifier.size(13.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = "Zero-Disk RAM: ${Formatters.bytes(state.totalRamCacheBytes)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = "Потоков: ${state.totalActiveStreams} • DHT: ${state.health?.dhtNodes ?: 0}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -199,7 +271,7 @@ fun DownloadsScreen(
             if (state.activePhoneTransfers.isNotEmpty()) {
                 item {
                     Text(
-                        "Передача в Загрузки/MagFlow",
+                        "Прямая загрузка в Загрузки/MagFlow",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.secondary,
                         fontWeight = FontWeight.SemiBold
@@ -289,13 +361,13 @@ fun DownloadsScreen(
                             )
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                if (state.torrents.isEmpty()) "Нет активных загрузок" else "Ничего не найдено",
+                                if (state.torrents.isEmpty()) "Zero-Disk Relay готов" else "Ничего не найдено",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Medium
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "Нажмите «+», чтобы вставить Magnet-ссылку — сервер быстро скачает файлы и передаст их в Загрузки на телефон.",
+                                "Нажмите «+», чтобы добавить Magnet или .torrent — сервер не занимает диск и сразу передаёт или стримит файлы прямо на ваш телефон.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 24.dp)
@@ -310,7 +382,7 @@ fun DownloadsScreen(
                         onClick = { onOpenDetail(torrent) },
                         onTogglePause = { viewModel.togglePause(torrent) },
                         onPullToPhone = { viewModel.pullTorrentToPhone(torrent.id) },
-                        onDelete = { viewModel.deleteTorrent(torrent.id, deleteFilesOnServer = true) }
+                        onDelete = { viewModel.deleteTorrent(torrent.id, deleteFilesOnServer = false) }
                     )
                 }
             }
@@ -329,8 +401,8 @@ private fun TorrentCard(
     onDelete: () -> Unit
 ) {
     val accent = when (torrent.status) {
-        "seeding" -> Color(0xFF16A34A)
-        "downloading" -> MaterialTheme.colorScheme.primary
+        "ready", "seeding" -> Color(0xFF16A34A)
+        "streaming", "downloading" -> MaterialTheme.colorScheme.primary
         "paused" -> Color(0xFFEA580C)
         "error" -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.tertiary
@@ -354,7 +426,10 @@ private fun TorrentCard(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = torrent.statusTitleRu,
+                        text = buildString {
+                            append(torrent.statusTitleRu)
+                            if (torrent.activeStreams > 0) append(" • ${torrent.activeStreams} поток.")
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = accent
                     )
@@ -376,15 +451,6 @@ private fun TorrentCard(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            LinearProgressIndicator(
-                progress = { torrent.progress.toFloat().coerceIn(0f, 1f) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(4.dp)),
-                color = accent
-            )
             Spacer(Modifier.height(8.dp))
 
             Row(
@@ -392,15 +458,15 @@ private fun TorrentCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${(torrent.progress * 100).toInt()}% • ${Formatters.bytes(torrent.downloadedBytes)} / ${Formatters.bytes(torrent.totalBytes)}",
+                        text = "${Formatters.bytes(torrent.totalBytes)} • Файлов: ${torrent.fileCount} • RAM: ${Formatters.bytes(torrent.ramCacheUsedBytes)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
                         text = if (torrent.downloadBps > 0) {
-                            "${Formatters.speed(torrent.downloadBps)} • Осталось ${Formatters.eta(torrent.etaSecs)} • Пиры ${torrent.activePeers}"
+                            "${Formatters.speed(torrent.downloadBps)} • Пиры: ${torrent.activePeers}/${torrent.knownPeers}"
                         } else {
                             "Пиры: ${torrent.activePeers} (известно ${torrent.knownPeers})"
                         },

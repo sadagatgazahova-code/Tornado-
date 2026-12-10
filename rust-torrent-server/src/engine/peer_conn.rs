@@ -13,12 +13,12 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tracing::{debug, trace, warn};
 
-const MAX_PIPELINE_DEPTH: usize = 24;
+const MAX_PIPELINE_DEPTH: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(7);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Runs the full BitTorrent Peer Wire + BEP 10 + BEP 9 (`ut_metadata`) + BEP 11 (`ut_pex`)
-/// session for a single peer connection.
+/// session for a single peer connection, reacting instantaneously to on-demand HTTP stream cursors.
 pub async fn run_peer_session(
     addr: SocketAddr,
     runtime: Arc<TorrentRuntime>,
@@ -52,14 +52,7 @@ pub async fn run_peer_session(
 
     runtime.register_peer(addr, remote_hs.peer_id).await;
 
-    let res = run_peer_loop(
-        &mut stream,
-        addr,
-        &runtime,
-        remote_hs,
-        listen_port,
-    )
-    .await;
+    let res = run_peer_loop(&mut stream, addr, &runtime, remote_hs, listen_port).await;
 
     if let Err(e) = res {
         trace!("Peer {addr} disconnected: {e}");
@@ -111,14 +104,17 @@ async fn run_peer_loop(
 
     let mut pause_rx = runtime.state_watch.clone();
     let meta_notify = runtime.metadata_ready_notify.clone();
+    let work_notify = runtime.work_notify.clone();
 
     loop {
         if runtime.is_stopped_or_paused() {
             break;
         }
 
+        let has_meta = runtime.has_metadata().await;
+
         // Apply any buffered bitfield/haves once metadata arrives
-        if runtime.has_metadata().await {
+        if has_meta {
             if !sent_bitfield {
                 if let Some(bf) = runtime.our_bitfield().await {
                     if bf.iter().any(|&b| b != 0) {
@@ -139,14 +135,37 @@ async fn run_peer_loop(
                     runtime.peer_have(addr, p as usize).await;
                 }
             }
-            if !am_interested && !runtime.is_complete().await {
+
+            let needs_work = runtime.needs_any_piece().await;
+            if needs_work && !am_interested {
                 PeerMessage::Interested.write_to(stream).await?;
                 am_interested = true;
+            } else if !needs_work && am_interested && in_flight.is_empty() {
+                PeerMessage::NotInterested.write_to(stream).await?;
+                am_interested = false;
             }
-        }
 
-        // If we are still missing Magnet metadata and peer supports BEP 9, request metadata pieces
-        if !runtime.has_metadata().await {
+            // Fill piece block request pipeline if unchoked and client stream needs pieces
+            if !peer_choking && needs_work {
+                let headroom = MAX_PIPELINE_DEPTH.saturating_sub(in_flight.len());
+                if headroom > 0 {
+                    let reqs = runtime
+                        .next_block_requests(&addr, &in_flight, headroom)
+                        .await;
+                    for req in reqs {
+                        PeerMessage::Request {
+                            index: req.piece,
+                            begin: req.begin,
+                            length: req.length,
+                        }
+                        .write_to(stream)
+                        .await?;
+                        in_flight.insert(req);
+                    }
+                }
+            }
+        } else {
+            // Still missing Magnet metadata: request BEP 9 metadata pieces
             if let (Some(ext_id), Some(total_sz)) = (remote_ut_metadata_id, remote_metadata_size) {
                 let missing = runtime
                     .next_missing_metadata_pieces(total_sz, &requested_meta_pieces, 4)
@@ -164,33 +183,14 @@ async fn run_peer_loop(
             }
         }
 
-        // Fill piece block request pipeline if unchoked and we have metadata
-        if !peer_choking && runtime.has_metadata().await && !runtime.is_complete().await {
-            let headroom = MAX_PIPELINE_DEPTH.saturating_sub(in_flight.len());
-            if headroom > 0 {
-                let reqs = runtime
-                    .next_block_requests(&addr, &in_flight, headroom)
-                    .await;
-                for req in reqs {
-                    PeerMessage::Request {
-                        index: req.piece,
-                        begin: req.begin,
-                        length: req.length,
-                    }
-                    .write_to(stream)
-                    .await?;
-                    in_flight.insert(req);
-                }
-            }
-        }
-
-        // Periodic KeepAlive every 60s
+        // Periodic KeepAlive every 60s to keep warm peer sockets alive during zero-disk idle
         if last_keepalive.elapsed() >= Duration::from_secs(60) {
             PeerMessage::KeepAlive.write_to(stream).await?;
             last_keepalive = Instant::now();
         }
 
-        // Wait for next incoming message, metadata arrival, or pause/stop signal
+        // Wait for next incoming message, on-demand stream wake, metadata arrival, or pause/stop
+        let work_fut = work_notify.notified();
         let msg = tokio::select! {
             _ = pause_rx.changed() => {
                 if runtime.is_stopped_or_paused() {
@@ -201,6 +201,9 @@ async fn run_peer_loop(
             _ = meta_notify.notified(), if !sent_bitfield => {
                 continue;
             }
+            _ = work_fut, if has_meta => {
+                continue;
+            }
             read_res = timeout(READ_TIMEOUT, PeerMessage::read_from(stream)) => {
                 match read_res {
                     Ok(Ok(m)) => m,
@@ -209,7 +212,6 @@ async fn run_peer_loop(
                         return Err(Box::new(e));
                     }
                     Err(_) => {
-                        // Read timeout: release stale in-flight requests and send KeepAlive
                         release_all_in_flight(runtime, &mut in_flight).await;
                         PeerMessage::KeepAlive.write_to(stream).await?;
                         last_keepalive = Instant::now();
@@ -230,7 +232,6 @@ async fn run_peer_loop(
             }
             PeerMessage::Interested => {
                 peer_interested = true;
-                // Unchoke peers so we can seed/reciprocate
                 PeerMessage::Unchoke.write_to(stream).await?;
             }
             PeerMessage::NotInterested => {
@@ -239,10 +240,6 @@ async fn run_peer_loop(
             PeerMessage::Bitfield(bits) => {
                 if runtime.has_metadata().await {
                     runtime.peer_bitfield(addr, &bits).await;
-                    if !am_interested && !runtime.is_complete().await {
-                        PeerMessage::Interested.write_to(stream).await?;
-                        am_interested = true;
-                    }
                 } else {
                     buffered_bitfield = Some(bits);
                 }
@@ -250,10 +247,6 @@ async fn run_peer_loop(
             PeerMessage::HaveAll => {
                 if runtime.has_metadata().await {
                     runtime.peer_have_all(addr).await;
-                    if !am_interested && !runtime.is_complete().await {
-                        PeerMessage::Interested.write_to(stream).await?;
-                        am_interested = true;
-                    }
                 } else {
                     buffered_have_all = true;
                 }
@@ -262,10 +255,6 @@ async fn run_peer_loop(
             PeerMessage::Have(piece_idx) => {
                 if runtime.has_metadata().await {
                     runtime.peer_have(addr, piece_idx as usize).await;
-                    if !am_interested && !runtime.is_complete().await {
-                        PeerMessage::Interested.write_to(stream).await?;
-                        am_interested = true;
-                    }
                 } else {
                     buffered_haves.push(piece_idx);
                 }
@@ -301,7 +290,6 @@ async fn run_peer_loop(
             }
             PeerMessage::Extended { ext_id, payload } => {
                 if ext_id == 0 {
-                    // BEP 10 Extended Handshake from remote peer
                     if let Ok(ext) = ExtendedHandshake::decode(&payload) {
                         remote_ut_metadata_id = ext.ut_metadata_id;
                         remote_metadata_size = ext.metadata_size;

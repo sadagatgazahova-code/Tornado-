@@ -25,17 +25,25 @@ data class TorrentSummary(
     val sequential: Boolean = false,
     @SerialName("file_count") val fileCount: Int = 0,
     @SerialName("added_at") val addedAt: Long = 0,
-    val error: String? = null
+    val error: String? = null,
+    @SerialName("ram_cache_used_bytes") val ramCacheUsedBytes: Long = 0,
+    @SerialName("active_streams") val activeStreams: Int = 0
 ) {
+    /**
+     * In Zero-Disk Live Stream Relay mode, any torrent with resolved metadata is immediately
+     * downloadable or streamable straight to the phone without pre-downloading to server disk!
+     */
     val isReadyForPhone: Boolean
-        get() = status == "seeding" || progress >= 0.9999
+        get() = fileCount > 0 && status in listOf("ready", "streaming", "seeding", "downloading")
 
     val statusTitleRu: String
         get() = when (status) {
             "fetching_metadata" -> "Поиск метаданных"
+            "ready" -> "Готов к прямой передаче"
+            "streaming" -> "Прямой поток (RAM)"
             "checking" -> "Проверка хэша"
-            "downloading" -> "Загрузка на сервер"
-            "seeding" -> "Готов к передаче"
+            "downloading" -> "Кэширование в RAM"
+            "seeding" -> "В RAM-кэше"
             "paused" -> "Пауза"
             "error" -> "Ошибка"
             else -> status
@@ -51,7 +59,8 @@ data class TorrentFileInfo(
     @SerialName("downloaded_bytes") val downloadedBytes: Long = 0,
     val progress: Double = 0.0,
     val selected: Boolean = true,
-    @SerialName("ready_for_iphone") val readyForPhone: Boolean = false
+    @SerialName("ready_for_iphone") val readyForPhone: Boolean = true,
+    @SerialName("is_media") val isMedia: Boolean = false
 )
 
 @Serializable
@@ -91,6 +100,8 @@ data class TorrentDetail(
     @SerialName("file_count") val fileCount: Int = 0,
     @SerialName("added_at") val addedAt: Long = 0,
     val error: String? = null,
+    @SerialName("ram_cache_used_bytes") val ramCacheUsedBytes: Long = 0,
+    @SerialName("active_streams") val activeStreams: Int = 0,
     @SerialName("magnet_uri") val magnetUri: String = "",
     @SerialName("piece_count") val pieceCount: Int = 0,
     @SerialName("piece_length") val pieceLength: Long = 0,
@@ -111,7 +122,11 @@ data class ServerHealth(
     @SerialName("total_download_bps") val totalDownloadBps: Long = 0,
     @SerialName("total_upload_bps") val totalUploadBps: Long = 0,
     @SerialName("download_dir") val downloadDir: String = "",
-    @SerialName("free_disk_bytes") val freeDiskBytes: Long = 0
+    @SerialName("free_disk_bytes") val freeDiskBytes: Long = 0,
+    @SerialName("zero_disk_mode") val zeroDiskMode: Boolean = true,
+    @SerialName("ram_cache_used_bytes") val ramCacheUsedBytes: Long = 0,
+    @SerialName("ram_cache_limit_bytes") val ramCacheLimitBytes: Long = 67_108_864,
+    @SerialName("active_streams") val activeStreams: Int = 0
 )
 
 @Serializable
@@ -121,7 +136,9 @@ data class ServerSettings(
     @SerialName("max_peers_per_torrent") val maxPeersPerTorrent: Int = 60,
     @SerialName("sequential_default") val sequentialDefault: Boolean = true,
     @SerialName("dht_enabled") val dhtEnabled: Boolean = true,
-    @SerialName("pex_enabled") val pexEnabled: Boolean = true
+    @SerialName("pex_enabled") val pexEnabled: Boolean = true,
+    @SerialName("ram_cache_mb") val ramCacheMb: Int = 64,
+    @SerialName("on_demand_only") val onDemandOnly: Boolean = true
 )
 
 @Serializable
@@ -141,6 +158,25 @@ data class AddMagnetRequest(
 data class UpdateTorrentRequest(
     val sequential: Boolean? = null,
     @SerialName("selected_files") val selectedFiles: List<Int>? = null
+)
+
+@Serializable
+data class AddTrackersRequest(
+    val trackers: List<String> = emptyList(),
+    val peers: List<String> = emptyList()
+)
+
+@Serializable
+data class AddTrackersResponse(
+    val ok: Boolean = true,
+    @SerialName("added_trackers") val addedTrackers: Int = 0,
+    @SerialName("added_peers") val addedPeers: Int = 0
+)
+
+@Serializable
+data class PurgeCacheResponse(
+    val ok: Boolean = true,
+    @SerialName("freed_bytes") val freedBytes: Long = 0
 )
 
 @Serializable
@@ -198,7 +234,7 @@ object Formatters {
             idx++
         }
         return if (idx == 0) {
-            "${bytes} Б"
+            "$bytes Б"
         } else {
             String.format(Locale.US, "%.1f %s", value, units[idx])
         }

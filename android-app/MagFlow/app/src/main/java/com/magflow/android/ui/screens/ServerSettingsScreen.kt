@@ -75,7 +75,7 @@ fun ServerSettingsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Live Server Health Card
+            // Live Zero-Disk Server Health Card
             item {
                 Card(shape = RoundedCornerShape(18.dp)) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -92,13 +92,12 @@ fun ServerSettingsScreen(
                                 )
                             }
                             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                            InfoRow("Аптайм", Formatters.uptime(health.uptimeSecs))
+                            InfoRow("Режим", if (health.zeroDiskMode) "Zero-Disk RAM Relay (0 Б на диске)" else health.downloadDir)
+                            InfoRow("RAM-буфер", "${Formatters.bytes(health.ramCacheUsedBytes)} / ${Formatters.bytes(health.ramCacheLimitBytes)}")
+                            InfoRow("Активных потоков", "${health.activeStreams}")
                             InfoRow("Узлов DHT (BEP 5)", "${health.dhtNodes}")
-                            InfoRow("Активных торрентов", "${health.activeTorrents}")
-                            if (health.freeDiskBytes > 0) {
-                                InfoRow("Свободно на диске", Formatters.bytes(health.freeDiskBytes))
-                            }
-                            InfoRow("Папка сервера", health.downloadDir)
+                            InfoRow("Торрентов в релее", "${health.activeTorrents}")
+                            InfoRow("Аптайм", Formatters.uptime(health.uptimeSecs))
                         } else {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Rounded.Warning, null, tint = Color(0xFFEA580C))
@@ -177,15 +176,15 @@ fun ServerSettingsScreen(
                         Text("Передача на Android", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
 
                         SettingSwitchRow(
-                            title = "Авто-передача в Загрузки/MagFlow",
-                            subtitle = "Автоматически скачивать готовые файлы с сервера на телефон",
+                            title = "Авто-скачивание сразу после метаданных",
+                            subtitle = "Начинать прямую загрузку в Загрузки/MagFlow сразу после добавления Magnet",
                             checked = state.autoDownloadToPhone,
                             onCheckedChange = { viewModel.setAutoDownload(it) }
                         )
 
                         SettingSwitchRow(
                             title = "Турбо-загрузка (4 потока HTTP Range)",
-                            subtitle = "Параллельное скачивание фрагментов на максимальной скорости",
+                            subtitle = "Параллельное скачивание фрагментов напрямую через релей",
                             checked = state.turboParallelTransfer,
                             onCheckedChange = { viewModel.setTurboParallel(it) }
                         )
@@ -193,20 +192,34 @@ fun ServerSettingsScreen(
                 }
             }
 
-            // Remote Rust Engine Settings
+            // Remote Rust Zero-Disk Engine Settings
             val remote = state.serverSettings
             if (remote != null) {
                 item {
                     var peersSlider by remember(remote.maxPeersPerTorrent) {
                         mutableFloatStateOf(remote.maxPeersPerTorrent.toFloat())
                     }
+                    var ramSlider by remember(remote.ramCacheMb) {
+                        mutableFloatStateOf(remote.ramCacheMb.coerceIn(16, 512).toFloat())
+                    }
+                    var speedMbSlider by remember(remote.maxDownloadBps) {
+                        mutableFloatStateOf((remote.maxDownloadBps / (1024L * 1024L)).coerceIn(0L, 50L).toFloat())
+                    }
+
                     Card(shape = RoundedCornerShape(18.dp)) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Движок BitTorrent на сервере", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text("Движок Zero-Disk на сервере", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+
+                            SettingSwitchRow(
+                                title = "Только по запросу (Zero-Disk)",
+                                subtitle = "Сервер не качает заранее и не расходует трафик без активного клиента",
+                                checked = remote.onDemandOnly,
+                                onCheckedChange = { viewModel.saveServerSettings(remote.copy(onDemandOnly = it)) }
+                            )
 
                             SettingSwitchRow(
                                 title = "Последовательная загрузка",
-                                subtitle = "По умолчанию для новых Magnet-ссылок",
+                                subtitle = "Приоритет начала и конца медиафайлов для мгновенного старта",
                                 checked = remote.sequentialDefault,
                                 onCheckedChange = { viewModel.saveServerSettings(remote.copy(sequentialDefault = it)) }
                             )
@@ -217,6 +230,34 @@ fun ServerSettingsScreen(
                                 checked = remote.dhtEnabled,
                                 onCheckedChange = { viewModel.saveServerSettings(remote.copy(dhtEnabled = it)) }
                             )
+
+                            Column {
+                                Text("RAM-буфер на торрент: ${ramSlider.toInt()} МБ", style = MaterialTheme.typography.bodyMedium)
+                                Slider(
+                                    value = ramSlider,
+                                    onValueChange = { ramSlider = it },
+                                    onValueChangeFinished = {
+                                        viewModel.saveServerSettings(remote.copy(ramCacheMb = ramSlider.toInt()))
+                                    },
+                                    valueRange = 16f..512f,
+                                    steps = 30
+                                )
+                            }
+
+                            Column {
+                                val speedLabel = if (speedMbSlider.toInt() == 0) "Без лимита" else "${speedMbSlider.toInt()} МБ/с"
+                                Text("Лимит скорости: $speedLabel", style = MaterialTheme.typography.bodyMedium)
+                                Slider(
+                                    value = speedMbSlider,
+                                    onValueChange = { speedMbSlider = it },
+                                    onValueChangeFinished = {
+                                        val bps = speedMbSlider.toInt().toLong() * 1024L * 1024L
+                                        viewModel.saveServerSettings(remote.copy(maxDownloadBps = bps))
+                                    },
+                                    valueRange = 0f..50f,
+                                    steps = 49
+                                )
+                            }
 
                             Column {
                                 Text("Макс. пиров на торрент: ${peersSlider.toInt()}", style = MaterialTheme.typography.bodyMedium)

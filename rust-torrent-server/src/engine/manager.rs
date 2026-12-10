@@ -1,6 +1,6 @@
 use crate::engine::peer_conn::{metadata_piece_count, run_peer_session};
 use crate::engine::scheduler::{BlockRequest, PieceScheduler};
-use crate::engine::storage::TorrentStorage;
+use crate::engine::storage::MemoryPieceCache;
 use crate::protocol::dht::DhtNode;
 use crate::protocol::magnet::{InfoHash, MagnetLink};
 use crate::protocol::metainfo::TorrentMetainfo;
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, watch, Notify, RwLock};
 use tracing::{info, warn};
 
 /// Default fallback open trackers added when a magnet link has zero trackers.
@@ -28,6 +28,8 @@ const FALLBACK_TRACKERS: &[&str] = &[
 #[serde(rename_all = "snake_case")]
 pub enum TorrentStatus {
     FetchingMetadata,
+    Ready,
+    Streaming,
     Checking,
     Downloading,
     Seeding,
@@ -55,6 +57,8 @@ pub struct TorrentSummary {
     pub file_count: usize,
     pub added_at: u64,
     pub error: Option<String>,
+    pub ram_cache_used_bytes: u64,
+    pub active_streams: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +71,7 @@ pub struct TorrentFileInfo {
     pub progress: f64,
     pub selected: bool,
     pub ready_for_iphone: bool,
+    pub is_media: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +113,18 @@ pub struct ServerSettings {
     pub sequential_default: bool,
     pub dht_enabled: bool,
     pub pex_enabled: bool,
+    #[serde(default = "default_ram_cache_mb")]
+    pub ram_cache_mb: usize,
+    #[serde(default = "default_on_demand_only")]
+    pub on_demand_only: bool,
+}
+
+fn default_ram_cache_mb() -> usize {
+    64
+}
+
+fn default_on_demand_only() -> bool {
+    true
 }
 
 impl Default for ServerSettings {
@@ -116,9 +133,11 @@ impl Default for ServerSettings {
             max_download_bps: 0, // unlimited
             max_upload_bps: 0,
             max_peers_per_torrent: 60,
-            sequential_default: true, // fast first-file availability for iPhone transfer
+            sequential_default: true,
             dht_enabled: true,
             pex_enabled: true,
+            ram_cache_mb: 64,
+            on_demand_only: true, // Zero-disk on-demand relay by default
         }
     }
 }
@@ -132,6 +151,60 @@ pub enum TorrentEvent {
     Completed { id: String, name: String },
     Removed { id: String },
     Error { id: String, message: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct FileStreamDescriptor {
+    pub index: usize,
+    pub name: String,
+    pub display_path: String,
+    pub global_offset: u64,
+    pub length: u64,
+    pub piece_length: u64,
+    pub is_media: bool,
+}
+
+/// RAII guard for a live HTTP download or video/audio stream cursor.
+/// Dropping this guard automatically unregisters the stream window and frees RAM cache protection.
+pub struct StreamGuard {
+    runtime: Arc<TorrentRuntime>,
+    pub stream_id: u64,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let rt = self.runtime.clone();
+        let sid = self.stream_id;
+        tokio::spawn(async move {
+            rt.unregister_stream(sid).await;
+        });
+    }
+}
+
+pub fn is_media_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(ext) = lower.rsplit('.').next() else {
+        return false;
+    };
+    matches!(
+        ext,
+        "mp4"
+            | "m4v"
+            | "mkv"
+            | "webm"
+            | "mov"
+            | "avi"
+            | "ts"
+            | "m2ts"
+            | "flv"
+            | "mp3"
+            | "m4a"
+            | "flac"
+            | "aac"
+            | "wav"
+            | "ogg"
+            | "opus"
+    )
 }
 
 #[derive(Default)]
@@ -178,7 +251,7 @@ struct TorrentInner {
     name: String,
     status: TorrentStatus,
     meta: Option<TorrentMetainfo>,
-    storage: Option<TorrentStorage>,
+    cache: Option<MemoryPieceCache>,
     scheduler: Option<PieceScheduler>,
     metadata_assembler: MetadataAssembler,
     sequential: bool,
@@ -195,24 +268,48 @@ struct TorrentInner {
     completed_emitted: bool,
 }
 
+impl TorrentInner {
+    fn recompute_status(&mut self, is_paused: bool) {
+        if is_paused {
+            self.status = TorrentStatus::Paused;
+            return;
+        }
+        let Some(sched) = self.scheduler.as_ref() else {
+            self.status = TorrentStatus::FetchingMetadata;
+            return;
+        };
+        if sched.active_stream_count() > 0 {
+            self.status = TorrentStatus::Streaming;
+        } else if sched.on_demand_only {
+            self.status = TorrentStatus::Ready;
+        } else if sched.is_complete() {
+            self.status = TorrentStatus::Seeding;
+        } else {
+            self.status = TorrentStatus::Downloading;
+        }
+    }
+}
+
 pub struct TorrentRuntime {
     pub id: String,
     pub info_hash: InfoHash,
     pub magnet_uri: String,
     pub added_at: u64,
-    pub download_dir: PathBuf,
     inner: RwLock<TorrentInner>,
     paused_or_stopped: AtomicBool,
     removed: AtomicBool,
     total_downloaded_counter: AtomicU64,
     total_uploaded_counter: AtomicU64,
+    next_stream_id: AtomicU64,
     pub state_watch: watch::Receiver<bool>,
     state_watch_tx: watch::Sender<bool>,
     pub metadata_ready_notify: Arc<Notify>,
+    pub work_notify: Arc<Notify>,
+    pub piece_ready_notify: Arc<Notify>,
     new_peer_notify: Arc<Notify>,
+    reannounce_notify: Arc<Notify>,
     events_tx: broadcast::Sender<TorrentEvent>,
     settings: Arc<RwLock<ServerSettings>>,
-    write_lock: Mutex<()>,
 }
 
 impl TorrentRuntime {
@@ -283,8 +380,11 @@ impl TorrentRuntime {
         guard.metadata_assembler = MetadataAssembler::default();
     }
 
+    /// Installs resolved BEP 9 / `.torrent` metadata purely into RAM (zero disk files created!).
     pub async fn install_metadata(&self, meta: TorrentMetainfo) {
-        let (name, file_count, storage, selected) = {
+        let cfg = self.settings.read().await.clone();
+        let ram_bytes = cfg.ram_cache_mb.clamp(8, 1024) * 1024 * 1024;
+        let (name, file_count) = {
             let mut guard = self.inner.write().await;
             if guard.meta.is_some() {
                 return;
@@ -294,39 +394,21 @@ impl TorrentRuntime {
             let sched = PieceScheduler::new(
                 meta.clone(),
                 guard.sequential,
+                cfg.on_demand_only,
                 guard.initial_selected_files.clone(),
+                ram_bytes,
             );
-            let selected = sched.selected_files.clone();
-            let storage = TorrentStorage::new(self.download_dir.clone(), meta.clone());
+            let cache = MemoryPieceCache::new(meta.clone(), ram_bytes);
             guard.name = name.clone();
             guard.meta = Some(meta);
-            guard.storage = Some(storage.clone());
+            guard.cache = Some(cache);
             guard.scheduler = Some(sched);
-            guard.status = if self.is_stopped_or_paused() {
-                TorrentStatus::Paused
-            } else {
-                TorrentStatus::Downloading
-            };
-            (name, file_count, storage, selected)
+            guard.recompute_status(self.is_stopped_or_paused());
+            (name, file_count)
         };
 
-        if let Err(e) = storage.prepare_files(&selected).await {
-            warn!("Failed to prepare files for {}: {e}", self.id);
-        }
-
-        // Verify any pre-existing files on disk for instant resume
-        let verified = storage.verify_existing_pieces().await;
-        if verified.iter().any(|&v| v) {
-            let mut guard = self.inner.write().await;
-            if let Some(sched) = guard.scheduler.as_mut() {
-                sched.set_verified_bitmap(verified);
-                if sched.is_complete() {
-                    guard.status = TorrentStatus::Seeding;
-                }
-            }
-        }
-
         self.metadata_ready_notify.notify_waiters();
+        self.work_notify.notify_waiters();
         let _ = self.events_tx.send(TorrentEvent::MetadataReady {
             id: self.id.clone(),
             name,
@@ -341,6 +423,16 @@ impl TorrentRuntime {
             .scheduler
             .as_ref()
             .map(|s| s.our_bitfield())
+    }
+
+    pub async fn needs_any_piece(&self) -> bool {
+        self.inner
+            .read()
+            .await
+            .scheduler
+            .as_ref()
+            .map(|s| s.needs_any_piece())
+            .unwrap_or(false)
     }
 
     pub async fn is_complete(&self) -> bool {
@@ -429,7 +521,9 @@ impl TorrentRuntime {
         self.total_downloaded_counter
             .fetch_add(block_len, Ordering::Relaxed);
 
-        let completed_piece = {
+        let mut completed_now = None;
+        let mut piece_cached_now = false;
+        {
             let mut guard = self.inner.write().await;
             if let Some(p) = guard.connected_peers.get_mut(&addr) {
                 p.downloaded_bytes += block_len;
@@ -438,39 +532,57 @@ impl TorrentRuntime {
                 .scheduler
                 .as_mut()
                 .and_then(|s| s.record_block(piece_idx, begin, block));
-            let storage = guard.storage.clone();
-            (maybe_piece, storage)
-        };
 
-        if let (Some(piece_data), Some(storage)) = completed_piece {
-            if storage.verify_piece_hash(piece_idx, &piece_data) {
-                let _lock = self.write_lock.lock().await;
-                if let Err(e) = storage.write_piece(piece_idx, &piece_data).await {
-                    warn!("Disk write failed for {} piece {}: {e}", self.id, piece_idx);
-                    return;
-                }
-                let mut completed_now = None;
-                {
-                    let mut guard = self.inner.write().await;
+            if let Some(piece_data) = maybe_piece {
+                let hash_ok = guard
+                    .cache
+                    .as_ref()
+                    .map(|c| c.verify_piece_hash(piece_idx, &piece_data))
+                    .unwrap_or(false);
+
+                if hash_ok {
+                    let protected = guard
+                        .scheduler
+                        .as_ref()
+                        .map(|s| s.protected_pieces())
+                        .unwrap_or_default();
+
+                    let evicted = if let Some(cache) = guard.cache.as_mut() {
+                        cache.insert_piece(piece_idx, piece_data, &protected)
+                    } else {
+                        Vec::new()
+                    };
+
                     if let Some(sched) = guard.scheduler.as_mut() {
-                        sched.mark_piece_verified(piece_idx);
+                        sched.mark_piece_cached(piece_idx);
+                        if !evicted.is_empty() {
+                            sched.mark_pieces_evicted(&evicted);
+                        }
                         if sched.is_complete() && !guard.completed_emitted {
-                            guard.status = TorrentStatus::Seeding;
                             guard.completed_emitted = true;
                             completed_now = Some(guard.name.clone());
                         }
                     }
+                    guard.recompute_status(self.is_stopped_or_paused());
+                    piece_cached_now = true;
+                } else {
+                    warn!(
+                        "SHA-1 hash mismatch for {} piece {} from {addr}",
+                        self.id, piece_idx
+                    );
                 }
-                if let Some(name) = completed_now {
-                    info!("Torrent completed: {} ({})", name, self.id);
-                    let _ = self.events_tx.send(TorrentEvent::Completed {
-                        id: self.id.clone(),
-                        name,
-                    });
-                }
-            } else {
-                warn!("SHA-1 hash mismatch for {} piece {} from {addr}", self.id, piece_idx);
             }
+        }
+
+        if piece_cached_now {
+            self.piece_ready_notify.notify_waiters();
+        }
+        if let Some(name) = completed_now {
+            info!("Torrent completed in RAM cache: {} ({})", name, self.id);
+            let _ = self.events_tx.send(TorrentEvent::Completed {
+                id: self.id.clone(),
+                name,
+            });
         }
 
         // Optional download bandwidth cap
@@ -483,25 +595,15 @@ impl TorrentRuntime {
         }
     }
 
+    /// Reads a slice from a piece currently in RAM cache (to reciprocate/seed to swarm peers).
     pub async fn read_verified_slice(
         &self,
         piece_idx: usize,
         begin: u32,
         length: u32,
     ) -> Option<Vec<u8>> {
-        let storage = {
-            let guard = self.inner.read().await;
-            let has = guard
-                .scheduler
-                .as_ref()
-                .map(|s| s.has_verified_piece(piece_idx))
-                .unwrap_or(false);
-            if !has {
-                return None;
-            }
-            guard.storage.clone()?
-        };
-        storage.read_slice(piece_idx, begin, length).await.ok()
+        let guard = self.inner.read().await;
+        guard.cache.as_ref()?.read_slice(piece_idx, begin, length)
     }
 
     pub async fn record_uploaded(&self, addr: SocketAddr, bytes: u64) {
@@ -530,18 +632,203 @@ impl TorrentRuntime {
         }
     }
 
+    /// Registers a live HTTP client stream / Range cursor and wakes all connected peers immediately.
+    pub async fn open_stream(
+        self: &Arc<Self>,
+        start_piece: usize,
+        end_piece: usize,
+        tail_hint_piece: Option<usize>,
+    ) -> StreamGuard {
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut guard = self.inner.write().await;
+            if let Some(sched) = guard.scheduler.as_mut() {
+                sched.register_stream(stream_id, start_piece, end_piece, tail_hint_piece);
+            }
+            guard.recompute_status(self.is_stopped_or_paused());
+        }
+        self.work_notify.notify_waiters();
+        self.new_peer_notify.notify_waiters();
+        StreamGuard {
+            runtime: self.clone(),
+            stream_id,
+        }
+    }
+
+    pub async fn unregister_stream(&self, stream_id: u64) {
+        {
+            let mut guard = self.inner.write().await;
+            if let Some(sched) = guard.scheduler.as_mut() {
+                sched.unregister_stream(stream_id);
+            }
+            guard.recompute_status(self.is_stopped_or_paused());
+        }
+        self.work_notify.notify_waiters();
+    }
+
+    /// Reads `piece_idx` directly from RAM cache or waits for BitTorrent peers to deliver and SHA-1
+    /// verify it on demand. Optionally releases `prev_piece_to_release` immediately once no active
+    /// stream protects it, keeping server RAM usage low even for 50 GB transfers!
+    pub async fn read_piece_for_stream(
+        &self,
+        stream_id: u64,
+        piece_idx: usize,
+        prev_piece_to_release: Option<usize>,
+        wait_timeout: Duration,
+    ) -> Result<Arc<Vec<u8>>, String> {
+        let deadline = Instant::now() + wait_timeout;
+
+        loop {
+            if self.removed.load(Ordering::Relaxed) {
+                return Err("Torrent removed".to_string());
+            }
+            if self.paused_or_stopped.load(Ordering::Relaxed) {
+                return Err("Torrent paused".to_string());
+            }
+
+            // Prepare waiter BEFORE acquiring lock so we can never miss a piece_ready notification
+            let notified = self.piece_ready_notify.notified();
+
+            {
+                let mut guard = self.inner.write().await;
+                let protected = if let Some(sched) = guard.scheduler.as_mut() {
+                    sched.advance_stream(stream_id, piece_idx);
+                    sched.protected_pieces()
+                } else {
+                    return Err("Torrent metadata not ready yet".to_string());
+                };
+
+                // Immediately free the previous streamed piece from RAM if no other stream needs it
+                if let Some(prev) = prev_piece_to_release {
+                    if prev != piece_idx {
+                        let freed = guard
+                            .cache
+                            .as_mut()
+                            .map(|c| c.release_if_unprotected(prev, &protected))
+                            .unwrap_or(false);
+                        if freed {
+                            if let Some(sched) = guard.scheduler.as_mut() {
+                                sched.mark_pieces_evicted(&[prev]);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(piece) = guard.cache.as_mut().and_then(|c| c.get_piece(piece_idx)) {
+                    // Wake peers so lookahead pieces ahead of our advanced cursor keep streaming
+                    drop(guard);
+                    self.work_notify.notify_waiters();
+                    return Ok(piece);
+                }
+            }
+
+            // Piece not yet in RAM: wake peers to prioritize it immediately
+            self.work_notify.notify_waiters();
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "Timed out waiting for piece {piece_idx} from BitTorrent peers"
+                ));
+            }
+            let step = (deadline - now).min(Duration::from_secs(2));
+            let _ = tokio::time::timeout(step, notified).await;
+        }
+    }
+
+    pub async fn file_stream_info(&self, file_index: usize) -> Option<FileStreamDescriptor> {
+        let guard = self.inner.read().await;
+        let meta = guard.meta.as_ref()?;
+        let entry = meta.files.get(file_index)?;
+        let file_name = entry
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| entry.display_path.clone());
+        let is_media = is_media_filename(&file_name);
+        Some(FileStreamDescriptor {
+            index: entry.index,
+            name: file_name,
+            display_path: entry.display_path.clone(),
+            global_offset: entry.offset,
+            length: entry.length,
+            piece_length: meta.piece_length as u64,
+            is_media,
+        })
+    }
+
+    pub async fn selected_files_for_archive(&self) -> Option<(String, Vec<FileStreamDescriptor>)> {
+        let guard = self.inner.read().await;
+        let meta = guard.meta.as_ref()?;
+        let sched = guard.scheduler.as_ref()?;
+        let mut items = Vec::new();
+        for (i, entry) in meta.files.iter().enumerate() {
+            if !sched.selected_files.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            let file_name = entry
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| entry.display_path.clone());
+            items.push(FileStreamDescriptor {
+                index: entry.index,
+                name: file_name.clone(),
+                display_path: entry.display_path.clone(),
+                global_offset: entry.offset,
+                length: entry.length,
+                piece_length: meta.piece_length as u64,
+                is_media: is_media_filename(&file_name),
+            });
+        }
+        Some((meta.name.clone(), items))
+    }
+
+    pub async fn all_files_descriptors(&self) -> Option<(String, Vec<FileStreamDescriptor>)> {
+        let guard = self.inner.read().await;
+        let meta = guard.meta.as_ref()?;
+        let items = meta
+            .files
+            .iter()
+            .map(|entry| {
+                let file_name = entry
+                    .path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| entry.display_path.clone());
+                FileStreamDescriptor {
+                    index: entry.index,
+                    name: file_name.clone(),
+                    display_path: entry.display_path.clone(),
+                    global_offset: entry.offset,
+                    length: entry.length,
+                    piece_length: meta.piece_length as u64,
+                    is_media: is_media_filename(&file_name),
+                }
+            })
+            .collect();
+        Some((meta.name.clone(), items))
+    }
+
     pub async fn summary(&self) -> TorrentSummary {
         let guard = self.inner.read().await;
-        let (total_bytes, downloaded_bytes, file_count) = match (&guard.meta, &guard.scheduler) {
-            (Some(meta), Some(sched)) => (
-                sched.wanted_total_bytes(),
-                sched.wanted_verified_bytes(),
-                meta.files.len(),
-            ),
-            _ => (0, 0, 0),
-        };
+        let (total_bytes, downloaded_bytes, file_count, active_streams) =
+            match (&guard.meta, &guard.scheduler) {
+                (Some(meta), Some(sched)) => (
+                    sched.wanted_total_bytes(),
+                    sched.wanted_verified_bytes(),
+                    meta.files.len(),
+                    sched.active_stream_count(),
+                ),
+                _ => (0, 0, 0, 0),
+            };
+        let ram_cache_used_bytes = guard
+            .cache
+            .as_ref()
+            .map(|c| c.used_bytes() as u64)
+            .unwrap_or(0);
         let progress = if total_bytes == 0 {
-            if matches!(guard.status, TorrentStatus::Seeding) {
+            if matches!(guard.status, TorrentStatus::Seeding | TorrentStatus::Ready) {
                 1.0
             } else {
                 0.0
@@ -577,6 +864,8 @@ impl TorrentRuntime {
             file_count,
             added_at: self.added_at,
             error: guard.error.clone(),
+            ram_cache_used_bytes,
+            active_streams,
         }
     }
 
@@ -600,12 +889,15 @@ impl TorrentRuntime {
                             TorrentFileInfo {
                                 index: f.index,
                                 path: f.display_path.clone(),
-                                name: file_name,
+                                name: file_name.clone(),
                                 length: f.length,
                                 downloaded_bytes: dl,
                                 progress: prog,
                                 selected: sched.selected_files.get(i).copied().unwrap_or(true),
-                                ready_for_iphone: prog >= 0.9999 && f.length > 0,
+                                // In Zero-Disk Live Stream Relay, every file is IMMEDIATELY
+                                // downloadable & streamable directly to the phone as soon as metadata arrives!
+                                ready_for_iphone: f.length > 0,
+                                is_media: is_media_filename(&file_name),
                             }
                         })
                         .collect();
@@ -645,42 +937,6 @@ impl TorrentRuntime {
             trackers,
         }
     }
-
-    pub async fn file_disk_path(&self, file_index: usize) -> Option<(PathBuf, String, u64)> {
-        let guard = self.inner.read().await;
-        let meta = guard.meta.as_ref()?;
-        let storage = guard.storage.as_ref()?;
-        let entry = meta.files.get(file_index)?;
-        let abs = storage.file_abs_path(file_index)?;
-        let file_name = entry
-            .path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| entry.display_path.clone());
-        Some((abs, file_name, entry.length))
-    }
-
-    pub async fn completed_files_for_archive(&self) -> Option<(String, Vec<(String, PathBuf, u64)>)> {
-        let guard = self.inner.read().await;
-        let meta = guard.meta.as_ref()?;
-        let storage = guard.storage.as_ref()?;
-        let sched = guard.scheduler.as_ref()?;
-        let mut items = Vec::new();
-        for (i, f) in meta.files.iter().enumerate() {
-            if !sched.selected_files.get(i).copied().unwrap_or(true) {
-                continue;
-            }
-            let (_, prog) = sched.file_progress(i);
-            if prog >= 0.9999 {
-                if let Some(abs) = storage.file_abs_path(i) {
-                    if abs.exists() {
-                        items.push((f.display_path.clone(), abs, f.length));
-                    }
-                }
-            }
-        }
-        Some((meta.name.clone(), items))
-    }
 }
 
 pub struct TorrentManager {
@@ -700,7 +956,16 @@ impl TorrentManager {
         listen_port: u16,
         enable_dht: bool,
     ) -> std::io::Result<Arc<Self>> {
-        tokio::fs::create_dir_all(&download_dir).await?;
+        Self::new_with_ram_cache(download_dir, listen_port, enable_dht, 64).await
+    }
+
+    pub async fn new_with_ram_cache(
+        download_dir: PathBuf,
+        listen_port: u16,
+        enable_dht: bool,
+        ram_cache_mb: usize,
+    ) -> std::io::Result<Arc<Self>> {
+        // Zero-Disk mode: do NOT create or write anything inside download_dir!
         let dht = if enable_dht {
             match DhtNode::start(listen_port).await {
                 Ok(n) => Some(n),
@@ -716,6 +981,7 @@ impl TorrentManager {
         let (events_tx, _) = broadcast::channel(256);
         let settings = Arc::new(RwLock::new(ServerSettings {
             dht_enabled: enable_dht,
+            ram_cache_mb: ram_cache_mb.clamp(8, 1024),
             ..Default::default()
         }));
 
@@ -782,9 +1048,30 @@ impl TorrentManager {
         self.settings.read().await.clone()
     }
 
-    pub async fn update_settings(&self, new_settings: ServerSettings) -> ServerSettings {
-        let mut guard = self.settings.write().await;
-        *guard = new_settings.clone();
+    pub async fn update_settings(&self, mut new_settings: ServerSettings) -> ServerSettings {
+        new_settings.ram_cache_mb = new_settings.ram_cache_mb.clamp(8, 1024);
+        new_settings.max_peers_per_torrent = new_settings.max_peers_per_torrent.clamp(5, 250);
+        {
+            let mut guard = self.settings.write().await;
+            *guard = new_settings.clone();
+        }
+        // Apply updated RAM cache limit and on-demand mode to all live torrents immediately
+        let ram_bytes = new_settings.ram_cache_mb * 1024 * 1024;
+        let rts: Vec<Arc<TorrentRuntime>> = self.torrents.read().await.values().cloned().collect();
+        for rt in rts {
+            {
+                let mut g = rt.inner.write().await;
+                if let Some(cache) = g.cache.as_mut() {
+                    cache.set_max_bytes(ram_bytes);
+                }
+                if let Some(sched) = g.scheduler.as_mut() {
+                    sched.on_demand_only = new_settings.on_demand_only;
+                    sched.update_cache_budget(ram_bytes);
+                }
+                g.recompute_status(rt.is_stopped_or_paused());
+            }
+            rt.work_notify.notify_waiters();
+        }
         new_settings
     }
 
@@ -824,7 +1111,6 @@ impl TorrentManager {
             info_hash: parsed.info_hash,
             magnet_uri: parsed.raw_uri.clone(),
             added_at: now_ts,
-            download_dir: self.download_dir.clone(),
             inner: RwLock::new(TorrentInner {
                 name: display_name,
                 status: if auto_start {
@@ -833,7 +1119,7 @@ impl TorrentManager {
                     TorrentStatus::Paused
                 },
                 meta: None,
-                storage: None,
+                cache: None,
                 scheduler: None,
                 metadata_assembler: MetadataAssembler::default(),
                 sequential: seq,
@@ -853,13 +1139,16 @@ impl TorrentManager {
             removed: AtomicBool::new(false),
             total_downloaded_counter: AtomicU64::new(0),
             total_uploaded_counter: AtomicU64::new(0),
+            next_stream_id: AtomicU64::new(0),
             state_watch: state_rx,
             state_watch_tx: state_tx,
             metadata_ready_notify: Arc::new(Notify::new()),
+            work_notify: Arc::new(Notify::new()),
+            piece_ready_notify: Arc::new(Notify::new()),
             new_peer_notify: Arc::new(Notify::new()),
+            reannounce_notify: Arc::new(Notify::new()),
             events_tx: self.events_tx.clone(),
             settings: self.settings.clone(),
-            write_lock: Mutex::new(()),
         });
 
         self.torrents.write().await.insert(id.clone(), runtime.clone());
@@ -906,16 +1195,15 @@ impl TorrentManager {
             info_hash: meta.info_hash,
             magnet_uri,
             added_at: now_ts,
-            download_dir: self.download_dir.clone(),
             inner: RwLock::new(TorrentInner {
                 name: meta.name.clone(),
                 status: if auto_start {
-                    TorrentStatus::Downloading
+                    TorrentStatus::Ready
                 } else {
                     TorrentStatus::Paused
                 },
                 meta: None,
-                storage: None,
+                cache: None,
                 scheduler: None,
                 metadata_assembler: MetadataAssembler::default(),
                 sequential: seq,
@@ -935,13 +1223,16 @@ impl TorrentManager {
             removed: AtomicBool::new(false),
             total_downloaded_counter: AtomicU64::new(0),
             total_uploaded_counter: AtomicU64::new(0),
+            next_stream_id: AtomicU64::new(0),
             state_watch: state_rx,
             state_watch_tx: state_tx,
             metadata_ready_notify: Arc::new(Notify::new()),
+            work_notify: Arc::new(Notify::new()),
+            piece_ready_notify: Arc::new(Notify::new()),
             new_peer_notify: Arc::new(Notify::new()),
+            reannounce_notify: Arc::new(Notify::new()),
             events_tx: self.events_tx.clone(),
             settings: self.settings.clone(),
-            write_lock: Mutex::new(()),
         });
 
         runtime.install_metadata(meta).await;
@@ -956,7 +1247,7 @@ impl TorrentManager {
         let dht = self.dht.clone();
         let settings = self.settings.clone();
 
-        // 1. Peer Discovery Loop (Trackers + DHT)
+        // 1. Peer Discovery Loop (Trackers + DHT + instant manual reannounce)
         let disc_rt = runtime.clone();
         let disc_settings = settings.clone();
         tokio::spawn(async move {
@@ -973,7 +1264,6 @@ impl TorrentManager {
                         )
                     };
 
-                    // Query all trackers concurrently
                     let req = AnnounceRequest {
                         info_hash: disc_rt.info_hash,
                         peer_id,
@@ -1026,7 +1316,6 @@ impl TorrentManager {
                         });
                     }
 
-                    // Query Mainline DHT if enabled and torrent is not private
                     if !is_private && disc_settings.read().await.dht_enabled {
                         if let Some(dht_node) = dht.clone() {
                             let rt_dht = disc_rt.clone();
@@ -1037,7 +1326,10 @@ impl TorrentManager {
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::select! {
+                    _ = disc_rt.reannounce_notify.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+                }
             }
         });
 
@@ -1070,7 +1362,7 @@ impl TorrentManager {
                     };
 
                     let slots = max_peers.saturating_sub(active_count);
-                    for addr in candidates.into_iter().take(slots.min(12)) {
+                    for addr in candidates.into_iter().take(slots.min(16)) {
                         attempted.insert(addr, Instant::now());
                         let rt_p = runtime.clone();
                         tokio::spawn(async move {
@@ -1107,6 +1399,7 @@ impl TorrentManager {
         rt.paused_or_stopped.store(true, Ordering::Relaxed);
         let _ = rt.state_watch_tx.send(true);
         rt.inner.write().await.status = TorrentStatus::Paused;
+        rt.piece_ready_notify.notify_waiters();
         true
     }
 
@@ -1118,42 +1411,102 @@ impl TorrentManager {
         let _ = rt.state_watch_tx.send(false);
         {
             let mut g = rt.inner.write().await;
-            g.status = if g.meta.is_none() {
-                TorrentStatus::FetchingMetadata
-            } else if g.scheduler.as_ref().map(|s| s.is_complete()).unwrap_or(false) {
-                TorrentStatus::Seeding
-            } else {
-                TorrentStatus::Downloading
-            };
+            g.recompute_status(false);
         }
         rt.new_peer_notify.notify_waiters();
+        rt.work_notify.notify_waiters();
         true
     }
 
+    /// Re-verifies cached pieces in RAM (Zero-Disk mode) and wakes swarm discovery.
     pub async fn recheck(&self, id: &str) -> bool {
         let Some(rt) = self.get_runtime(id).await else {
             return false;
         };
-        let storage = {
+        {
             let mut g = rt.inner.write().await;
-            g.status = TorrentStatus::Checking;
-            g.storage.clone()
-        };
-        if let Some(st) = storage {
-            let verified = st.verify_existing_pieces().await;
+            g.recompute_status(rt.is_stopped_or_paused());
+        }
+        rt.reannounce_notify.notify_waiters();
+        rt.new_peer_notify.notify_waiters();
+        true
+    }
+
+    /// Adds custom tracker URLs and/or manual `ip:port` peers to a live torrent and wakes discovery.
+    pub async fn add_trackers_or_peers(
+        &self,
+        id: &str,
+        trackers: Vec<String>,
+        peers: Vec<String>,
+    ) -> Option<(usize, usize)> {
+        let rt = self.get_runtime(id).await?;
+        let mut added_trackers = 0usize;
+        let mut added_peers = 0usize;
+
+        {
             let mut g = rt.inner.write().await;
-            if let Some(sched) = g.scheduler.as_mut() {
-                sched.set_verified_bitmap(verified);
-                g.status = if rt.is_stopped_or_paused() {
-                    TorrentStatus::Paused
-                } else if sched.is_complete() {
-                    TorrentStatus::Seeding
-                } else {
-                    TorrentStatus::Downloading
-                };
+            for raw in trackers {
+                let url = raw.trim().to_string();
+                if (url.starts_with("udp://")
+                    || url.starts_with("http://")
+                    || url.starts_with("https://"))
+                    && !g.trackers.contains(&url)
+                {
+                    g.trackers.push(url);
+                    added_trackers += 1;
+                }
+            }
+            for raw_peer in peers {
+                if let Ok(addr) = raw_peer.trim().parse::<SocketAddr>() {
+                    if g.known_peers.insert(addr) {
+                        added_peers += 1;
+                    }
+                }
             }
         }
+
+        if added_trackers > 0 {
+            rt.reannounce_notify.notify_waiters();
+        }
+        if added_peers > 0 {
+            rt.new_peer_notify.notify_waiters();
+        }
+        Some((added_trackers, added_peers))
+    }
+
+    /// Forces immediate tracker announce + DHT peer refresh for a torrent.
+    pub async fn reannounce(&self, id: &str) -> bool {
+        let Some(rt) = self.get_runtime(id).await else {
+            return false;
+        };
+        rt.reannounce_notify.notify_waiters();
+        rt.new_peer_notify.notify_waiters();
         true
+    }
+
+    /// Purges all unprotected pieces from RAM cache for a torrent and returns freed bytes.
+    pub async fn purge_cache(&self, id: &str) -> Option<u64> {
+        let rt = self.get_runtime(id).await?;
+        let freed = {
+            let mut g = rt.inner.write().await;
+            let protected = g
+                .scheduler
+                .as_ref()
+                .map(|s| s.protected_pieces())
+                .unwrap_or_default();
+            let before = g.cache.as_ref().map(|c| c.used_bytes()).unwrap_or(0);
+            let evicted = g
+                .cache
+                .as_mut()
+                .map(|c| c.purge(&protected))
+                .unwrap_or_default();
+            let after = g.cache.as_ref().map(|c| c.used_bytes()).unwrap_or(0);
+            if let Some(sched) = g.scheduler.as_mut() {
+                sched.mark_pieces_evicted(&evicted);
+            }
+            before.saturating_sub(after) as u64
+        };
+        Some(freed)
     }
 
     pub async fn update_torrent_settings(
@@ -1163,7 +1516,7 @@ impl TorrentManager {
         selected_files: Option<Vec<usize>>,
     ) -> Option<TorrentDetail> {
         let rt = self.get_runtime(id).await?;
-        let storage_prep = {
+        {
             let mut g = rt.inner.write().await;
             if let Some(seq) = sequential {
                 g.sequential = seq;
@@ -1173,43 +1526,26 @@ impl TorrentManager {
             }
             if let Some(sel) = selected_files {
                 g.initial_selected_files = Some(sel.clone());
-                let sched_res = if let Some(sched) = g.scheduler.as_mut() {
+                if let Some(sched) = g.scheduler.as_mut() {
                     sched.set_selected_files(&sel);
-                    Some((sched.is_complete(), sched.selected_files.clone()))
-                } else {
-                    None
-                };
-                if let Some((complete, sel_mask)) = sched_res {
-                    if !complete && !rt.is_stopped_or_paused() {
-                        g.status = TorrentStatus::Downloading;
-                        g.completed_emitted = false;
-                    }
-                    Some((g.storage.clone(), sel_mask))
-                } else {
-                    None
                 }
-            } else {
-                None
+                g.completed_emitted = false;
+                g.recompute_status(rt.is_stopped_or_paused());
             }
-        };
-        if let Some((Some(st), sel_mask)) = storage_prep {
-            let _ = st.prepare_files(&sel_mask).await;
         }
+        rt.work_notify.notify_waiters();
         Some(rt.detail().await)
     }
 
-    pub async fn remove(&self, id: &str, delete_files: bool) -> bool {
+    pub async fn remove(&self, id: &str, _delete_files: bool) -> bool {
         let removed = self.torrents.write().await.remove(id);
         let Some(rt) = removed else {
             return false;
         };
         rt.removed.store(true, Ordering::Relaxed);
         let _ = rt.state_watch_tx.send(true);
-        if delete_files {
-            if let Some(st) = rt.inner.read().await.storage.clone() {
-                let _ = st.delete_files().await;
-            }
-        }
+        rt.piece_ready_notify.notify_waiters();
+        // Zero-disk mode: dropping TorrentRuntime automatically frees its RAM piece cache!
         let _ = self.events_tx.send(TorrentEvent::Removed {
             id: id.to_string(),
         });

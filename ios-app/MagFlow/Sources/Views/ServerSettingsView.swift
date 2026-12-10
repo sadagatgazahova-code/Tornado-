@@ -5,7 +5,7 @@ struct ServerSettingsView: View {
 
     @State private var showAddServer = false
     @State private var editName = ""
-    @State private var editURL = "http://192.168.1.100:8080"
+    @State private var editURL = "http://e1.aurorix.net:20323"
     @State private var editToken = ""
     @State private var editingProfileID: UUID?
 
@@ -14,8 +14,8 @@ struct ServerSettingsView: View {
 
         NavigationStack {
             Form {
-                // Live Server Health Card
-                Section("Статус Rust-сервера") {
+                // Live Zero-Disk Server Health Card
+                Section("Статус Zero-Disk релея") {
                     if let health = store.health, store.isConnected {
                         HStack {
                             Label("Подключено (v\(health.version))", systemImage: "checkmark.circle.fill")
@@ -26,12 +26,14 @@ struct ServerSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        LabeledContent("Режим", value: health.zeroDiskMode ? "Zero-Disk RAM (0 Б на диске)" : health.downloadDir)
+                        LabeledContent(
+                            "RAM-буфер",
+                            value: "\(Formatters.bytes(health.ramCacheUsedBytes)) / \(Formatters.bytes(health.ramCacheLimitBytes))"
+                        )
+                        LabeledContent("Активных потоков", value: "\(health.activeStreams)")
                         LabeledContent("Узлов DHT (BEP 5)", value: "\(health.dhtNodes)")
-                        LabeledContent("Активных торрентов", value: "\(health.activeTorrents)")
-                        if health.freeDiskBytes > 0 {
-                            LabeledContent("Свободно на диске", value: Formatters.bytes(health.freeDiskBytes))
-                        }
-                        LabeledContent("Папка сервера", value: health.downloadDir)
+                        LabeledContent("Торрентов в релее", value: "\(health.activeTorrents)")
                     } else {
                         VStack(alignment: .leading, spacing: 6) {
                             Label("Сервер недоступен", systemImage: "exclamationmark.triangle.fill")
@@ -109,8 +111,8 @@ struct ServerSettingsView: View {
                 Section("Передача на iPhone") {
                     Toggle(isOn: $bindableStore.autoDownloadToPhone) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Авто-передача в «Файлы»")
-                            Text("Как только сервер докачает торрент, iPhone сам скачает файл в общую папку")
+                            Text("Авто-скачивание после метаданных")
+                            Text("Начинать прямую загрузку в «Файлы» сразу после добавления Magnet")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -119,7 +121,7 @@ struct ServerSettingsView: View {
                     Toggle(isOn: $bindableStore.turboParallelTransfer) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Турбо-загрузка (4 потока HTTP Range)")
-                            Text("Параллельное скачивание фрагментов с сервера на максимальной скорости")
+                            Text("Параллельное скачивание фрагментов напрямую через релей")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -128,10 +130,26 @@ struct ServerSettingsView: View {
                     Toggle("Разрешить сотовую связь (LTE/5G)", isOn: $bindableStore.allowCellularTransfer)
                 }
 
-                // Remote Rust Engine Settings
+                // Remote Rust Zero-Disk Engine Settings
                 if let settings = store.serverSettings {
-                    Section("Движок BitTorrent на сервере") {
-                        Toggle("Последовательная загрузка по умолчанию", isOn: Binding(
+                    Section("Движок Zero-Disk на сервере") {
+                        Toggle(isOn: Binding(
+                            get: { settings.onDemandOnly },
+                            set: { val in
+                                var copy = settings
+                                copy.onDemandOnly = val
+                                Task { await store.saveServerSettings(copy) }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Только по запросу (Zero-Disk)")
+                                Text("Сервер не качает заранее и не тратит трафик без клиента")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Toggle("Последовательный режим по умолчанию", isOn: Binding(
                             get: { settings.sequentialDefault },
                             set: { val in
                                 var copy = settings
@@ -148,6 +166,35 @@ struct ServerSettingsView: View {
                                 Task { await store.saveServerSettings(copy) }
                             }
                         ))
+
+                        Stepper(
+                            "RAM-буфер на торрент: \(settings.ramCacheMb) МБ",
+                            value: Binding(
+                                get: { settings.ramCacheMb },
+                                set: { val in
+                                    var copy = settings
+                                    copy.ramCacheMb = val
+                                    Task { await store.saveServerSettings(copy) }
+                                }
+                            ),
+                            in: 16...512,
+                            step: 16
+                        )
+
+                        let speedMB = Int(settings.maxDownloadBps / (1024 * 1024))
+                        Stepper(
+                            "Лимит скорости: \(speedMB == 0 ? "Без лимита" : "\(speedMB) МБ/с")",
+                            value: Binding(
+                                get: { speedMB },
+                                set: { val in
+                                    var copy = settings
+                                    copy.maxDownloadBps = UInt64(max(0, val)) * 1024 * 1024
+                                    Task { await store.saveServerSettings(copy) }
+                                }
+                            ),
+                            in: 0...50,
+                            step: 2
+                        )
 
                         Stepper(
                             "Макс. пиров на торрент: \(settings.maxPeersPerTorrent)",
@@ -173,8 +220,8 @@ struct ServerSettingsView: View {
                 NavigationStack {
                     Form {
                         Section("Параметры подключения") {
-                            TextField("Название (напр. Домашний NAS)", text: $editName)
-                            TextField("URL (http://ip:8080 или https://...)", text: $editURL)
+                            TextField("Название (напр. Rust-сервер)", text: $editName)
+                            TextField("URL (http://ip:20323 или https://...)", text: $editURL)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .keyboardType(.URL)

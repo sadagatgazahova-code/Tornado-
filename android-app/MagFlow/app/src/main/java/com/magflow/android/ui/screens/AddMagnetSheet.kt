@@ -51,7 +51,7 @@ fun AddMagnetSheet(
     val context = LocalContext.current
     var magnetText by remember(initialMagnet) { mutableStateOf(initialMagnet) }
     var sequential by remember { mutableStateOf(true) }
-    var autoPull by remember { mutableStateOf(true) }
+    var autoPull by remember { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
@@ -85,7 +85,7 @@ fun AddMagnetSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Новая загрузка", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("Добавить в Zero-Disk релей", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
 
             OutlinedTextField(
                 value = magnetText,
@@ -137,9 +137,9 @@ fun AddMagnetSheet(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Авто-сохранение в Загрузки", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("Сразу скачать на телефон", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Text(
-                        "Сразу скачать файл в Downloads/MagFlow после готовности на сервере",
+                        "Начать прямую загрузку в Downloads/MagFlow сразу после получения метаданных",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -153,9 +153,9 @@ fun AddMagnetSheet(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Последовательная загрузка", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("Последовательный режим", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Text(
-                        "Качать части по порядку — первые файлы готовы быстрее",
+                        "Оптимально для онлайн-просмотра видео и быстрой перемотки",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -186,7 +186,7 @@ fun AddMagnetSheet(
                 if (submitting) {
                     CircularProgressIndicator(strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                 } else {
-                    Text("Отправить на сервер и скачать", fontWeight = FontWeight.SemiBold)
+                    Text("Добавить в релей (0 Б на сервере)", fontWeight = FontWeight.SemiBold)
                 }
             }
         }

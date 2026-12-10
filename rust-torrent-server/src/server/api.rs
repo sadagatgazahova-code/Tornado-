@@ -1,4 +1,7 @@
-use crate::engine::manager::{ServerSettings, TorrentEvent, TorrentManager, TorrentSummary};
+use crate::engine::manager::{
+    ServerSettings, StreamGuard, TorrentEvent, TorrentManager, TorrentRuntime, TorrentSummary,
+};
+use crate::protocol::magnet::MagnetLink;
 use crate::server::zip_stream::stream_zip_archive;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -12,8 +15,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use std::time::Duration;
 use tower_http::cors::CorsLayer;
 
 #[derive(Clone)]
@@ -33,6 +35,10 @@ pub struct HealthResponse {
     pub total_upload_bps: u64,
     pub download_dir: String,
     pub free_disk_bytes: u64,
+    pub zero_disk_mode: bool,
+    pub ram_cache_used_bytes: u64,
+    pub ram_cache_limit_bytes: u64,
+    pub active_streams: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +47,11 @@ pub struct AddMagnetPayload {
     pub sequential: Option<bool>,
     pub selected_files: Option<Vec<usize>>,
     pub auto_start: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InspectMagnetPayload {
+    pub magnet_uri: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,8 +66,20 @@ pub struct UpdateTorrentPayload {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct AddTrackersPayload {
+    pub trackers: Option<Vec<String>>,
+    pub peers: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct DeleteQuery {
     pub delete_files: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadQuery {
+    pub inline: Option<u8>,
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +90,7 @@ pub struct TokenQuery {
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/health", get(health_handler))
+        .route("/api/inspect-magnet", post(inspect_magnet_handler))
         .route("/api/torrents", get(list_torrents_handler))
         .route("/api/torrents/magnet", post(add_magnet_handler))
         .route("/api/torrents/file", post(add_torrent_file_handler))
@@ -77,6 +101,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/torrents/:id/pause", post(pause_torrent_handler))
         .route("/api/torrents/:id/resume", post(resume_torrent_handler))
         .route("/api/torrents/:id/recheck", post(recheck_torrent_handler))
+        .route("/api/torrents/:id/reannounce", post(reannounce_torrent_handler))
+        .route("/api/torrents/:id/purge-cache", post(purge_cache_handler))
+        .route("/api/torrents/:id/trackers", post(add_trackers_handler))
         .route(
             "/api/torrents/:id/settings",
             patch(update_torrent_settings_handler),
@@ -85,6 +112,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/torrents/:id/files/:file_index/download",
             get(download_file_handler),
         )
+        .route("/api/torrents/:id/playlist.m3u", get(playlist_m3u_handler))
         .route("/api/torrents/:id/archive", get(download_archive_handler))
         .route(
             "/api/settings",
@@ -124,7 +152,7 @@ async fn auth_middleware(
         return next.run(req).await;
     }
 
-    // 2. Fallback: ?token=<token> (needed by iOS background URLSession & WebSocket URLs)
+    // 2. Fallback: ?token=<token> (needed by iOS/Android video players, M3U playlists & WebSocket URLs)
     let query_ok = req
         .uri()
         .query()
@@ -160,9 +188,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     let torrents = state.manager.list_torrents().await;
+    let settings = state.manager.settings().await;
     let total_download_bps = torrents.iter().map(|t| t.download_bps).sum();
     let total_upload_bps = torrents.iter().map(|t| t.upload_bps).sum();
-    let free_disk_bytes = get_free_disk_bytes(&state.manager.download_dir);
+    let ram_cache_used_bytes = torrents.iter().map(|t| t.ram_cache_used_bytes).sum();
+    let active_streams = torrents.iter().map(|t| t.active_streams).sum();
+    let ram_cache_limit_bytes = (settings.ram_cache_mb as u64) * 1024 * 1024;
 
     Json(HealthResponse {
         status: "ok",
@@ -172,9 +203,24 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
         active_torrents: torrents.len(),
         total_download_bps,
         total_upload_bps,
-        download_dir: state.manager.download_dir.display().to_string(),
-        free_disk_bytes,
+        download_dir: "RAM (Zero-Disk Relay)".to_string(),
+        free_disk_bytes: 0,
+        zero_disk_mode: true,
+        ram_cache_used_bytes,
+        ram_cache_limit_bytes,
+        active_streams,
     })
+}
+
+async fn inspect_magnet_handler(Json(payload): Json<InspectMagnetPayload>) -> Response {
+    match MagnetLink::parse(&payload.magnet_uri) {
+        Ok(parsed) => Json(parsed).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_torrents_handler(State(state): State<AppState>) -> Json<Vec<TorrentSummary>> {
@@ -293,6 +339,55 @@ async fn recheck_torrent_handler(
     }
 }
 
+async fn reannounce_torrent_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if state.manager.reannounce(&id).await {
+        Json(serde_json::json!({ "ok": true })).into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn purge_cache_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.manager.purge_cache(&id).await {
+        Some(freed_bytes) => Json(serde_json::json!({
+            "ok": true,
+            "freed_bytes": freed_bytes
+        }))
+        .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn add_trackers_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<AddTrackersPayload>,
+) -> Response {
+    match state
+        .manager
+        .add_trackers_or_peers(
+            &id,
+            payload.trackers.unwrap_or_default(),
+            payload.peers.unwrap_or_default(),
+        )
+        .await
+    {
+        Some((added_trackers, added_peers)) => Json(serde_json::json!({
+            "ok": true,
+            "added_trackers": added_trackers,
+            "added_peers": added_peers
+        }))
+        .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn update_torrent_settings_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -324,44 +419,48 @@ async fn delete_torrent_handler(
     }
 }
 
-/// High-speed HTTP Range (`206 Partial Content` / `200 OK`) file transfer directly to iPhone.
-/// Streams in 256 KiB async chunks with `Accept-Ranges: bytes`, `ETag`, and UTF-8 `Content-Disposition`
-/// so iOS `URLSessionDownloadTask` supports background downloading, resume, and multi-chunk acceleration.
+struct RelayStreamState {
+    runtime: Arc<TorrentRuntime>,
+    guard: StreamGuard,
+    piece_length: u64,
+    cursor: u64,
+    global_end: u64,
+    current_piece: Option<(usize, Arc<Vec<u8>>)>,
+    prev_piece_to_release: Option<usize>,
+}
+
+/// Zero-Disk Live Stream Relay (`200 OK` / `206 Partial Content`):
+/// Streams verified BitTorrent pieces directly from swarm peers through a bounded RAM ring buffer
+/// straight to the client phone/player. Supports instant seek for video players, 4-stream parallel
+/// Range downloads, and `?inline=1` for native video/audio playback.
 async fn download_file_handler(
     State(state): State<AppState>,
     Path((id, file_index)): Path<(String, usize)>,
+    Query(query): Query<DownloadQuery>,
     headers: HeaderMap,
 ) -> Response {
     let Some(rt) = state.manager.get_runtime(&id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((abs_path, file_name, expected_len)) = rt.file_disk_path(file_index).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Ok(mut file) = File::open(&abs_path).await else {
+    let Some(file) = rt.file_stream_info(file_index).await else {
         return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "File not yet written to disk" })),
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Torrent metadata not resolved yet" })),
         )
             .into_response();
     };
-    let actual_len = file
-        .metadata()
-        .await
-        .map(|m| m.len())
-        .unwrap_or(expected_len);
 
+    let actual_len = file.length;
     if actual_len == 0 {
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_LENGTH, "0")
+            .header(header::ACCEPT_RANGES, "bytes")
             .body(Body::empty())
             .unwrap();
     }
 
-    let range_header = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok());
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
     let (status, start, end) = if let Some(rh) = range_header {
         match parse_byte_range(rh, actual_len) {
@@ -378,40 +477,112 @@ async fn download_file_handler(
         (StatusCode::OK, 0, actual_len - 1)
     };
 
-    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-
     let remaining = end - start + 1;
-    let mime = mime_guess::from_path(&file_name)
+    let global_start = file.global_offset + start;
+    let global_end = file.global_offset + end;
+    let piece_len = file.piece_length.max(1);
+    let start_piece = (global_start / piece_len) as usize;
+    let end_piece = (global_end / piece_len) as usize;
+
+    // For video/audio files starting at offset 0, hint the tail piece too (MP4 moov atom / MKV cues)
+    let tail_hint = if file.is_media && start == 0 && end_piece > start_piece {
+        Some(end_piece)
+    } else {
+        None
+    };
+
+    let guard = rt.open_stream(start_piece, end_piece, tail_hint).await;
+
+    let mime = mime_guess::from_path(&file.name)
         .first_or_octet_stream()
         .to_string();
-    let encoded_name = urlencoding::encode(&file_name);
-    let safe_ascii = file_name
+    let encoded_name = urlencoding::encode(&file.name);
+    let safe_ascii = file
+        .name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect::<String>();
-    let disposition = format!(
-        "attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{encoded_name}"
-    );
+    let disp_kind = if query.inline == Some(1) {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let disposition =
+        format!("{disp_kind}; filename=\"{safe_ascii}\"; filename*=UTF-8''{encoded_name}");
     let etag = format!("\"{id}-{file_index}-{actual_len}\"");
 
-    // Stream 256 KiB chunks asynchronously
-    let chunk_stream = stream::unfold((file, remaining), |(mut f, mut rem)| async move {
-        if rem == 0 {
+    let initial_state = RelayStreamState {
+        runtime: rt,
+        guard,
+        piece_length: piece_len,
+        cursor: global_start,
+        global_end,
+        current_piece: None,
+        prev_piece_to_release: None,
+    };
+
+    let chunk_stream = stream::unfold(initial_state, |mut st| async move {
+        if st.cursor > st.global_end {
             return None;
         }
-        let to_read = (rem as usize).min(256 * 1024);
-        let mut buf = vec![0u8; to_read];
-        match f.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                rem -= n as u64;
-                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), (f, rem)))
+        let piece_idx = (st.cursor / st.piece_length) as usize;
+
+        let need_fetch = st
+            .current_piece
+            .as_ref()
+            .map(|(idx, _)| *idx != piece_idx)
+            .unwrap_or(true);
+
+        if need_fetch {
+            let prev = st.current_piece.take().map(|(idx, _)| idx).or(st.prev_piece_to_release.take());
+            match st
+                .runtime
+                .read_piece_for_stream(st.guard.stream_id, piece_idx, prev, Duration::from_secs(90))
+                .await
+            {
+                Ok(data) => {
+                    st.current_piece = Some((piece_idx, data));
+                }
+                Err(e) => {
+                    return Some((
+                        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, e)),
+                        RelayStreamState {
+                            cursor: st.global_end + 1,
+                            ..st
+                        },
+                    ));
+                }
             }
-            Err(e) => Some((Err(e), (f, 0))),
         }
+
+        let Some((_, ref piece_arc)) = st.current_piece else {
+            return None;
+        };
+
+        let piece_base = (piece_idx as u64) * st.piece_length;
+        let offset_in_piece = (st.cursor - piece_base) as usize;
+        let avail_in_piece = piece_arc.len().saturating_sub(offset_in_piece);
+        let remaining_in_req = (st.global_end - st.cursor + 1) as usize;
+        let to_send = avail_in_piece.min(remaining_in_req).min(256 * 1024);
+
+        if to_send == 0 {
+            return None;
+        }
+
+        let chunk = Bytes::copy_from_slice(&piece_arc[offset_in_piece..offset_in_piece + to_send]);
+        st.cursor += to_send as u64;
+        if offset_in_piece + to_send >= piece_arc.len() {
+            st.prev_piece_to_release = Some(piece_idx);
+            st.current_piece = None;
+        }
+
+        Some((Ok::<Bytes, std::io::Error>(chunk), st))
     });
 
     let mut builder = Response::builder()
@@ -432,7 +603,69 @@ async fn download_file_handler(
     builder.body(Body::from_stream(chunk_stream)).unwrap()
 }
 
-/// Streams all completed selected files of a torrent as a single uncompressed ZIP archive.
+/// Generates an authenticated `.m3u` playlist of direct inline stream URLs for VLC / Infuse / MX Player.
+async fn playlist_m3u_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(rt) = state.manager.get_runtime(&id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some((name, all_files)) = rt.all_files_descriptors().await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Torrent metadata not resolved yet" })),
+        )
+            .into_response();
+    };
+
+    let media_files: Vec<_> = all_files.iter().filter(|f| f.is_media).collect();
+    let targets: Vec<_> = if media_files.is_empty() {
+        all_files.iter().collect()
+    } else {
+        media_files
+    };
+
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost:8080");
+
+    let token_suffix = state
+        .api_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("&token={}", urlencoding::encode(t)))
+        .unwrap_or_default();
+
+    let mut m3u = String::from("#EXTM3U\n");
+    for f in targets {
+        m3u.push_str(&format!("#EXTINF:-1,{}\n", f.name));
+        m3u.push_str(&format!(
+            "{scheme}://{host}/api/torrents/{id}/files/{}/download?inline=1{token_suffix}\n",
+            f.index
+        ));
+    }
+
+    let playlist_name = format!("{name}.m3u");
+    let encoded_name = urlencoding::encode(&playlist_name);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/x-mpegurl; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("inline; filename*=UTF-8''{encoded_name}"),
+        )
+        .body(Body::from(m3u))
+        .unwrap()
+}
+
+/// Streams all selected files of a torrent directly from BitTorrent peers through RAM as a single ZIP.
 async fn download_archive_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -440,18 +673,22 @@ async fn download_archive_handler(
     let Some(rt) = state.manager.get_runtime(&id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((name, files)) = rt.completed_files_for_archive().await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let Some((name, files)) = rt.selected_files_for_archive().await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Torrent metadata not resolved yet" })),
+        )
+            .into_response();
     };
     if files.is_empty() {
         return (
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "No completed files available to archive yet" })),
+            Json(serde_json::json!({ "error": "No selected files to archive" })),
         )
             .into_response();
     }
 
-    let rx = stream_zip_archive(files);
+    let rx = stream_zip_archive(rt, files);
     let body_stream = stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
@@ -488,7 +725,6 @@ async fn ws_events_handler(
 }
 
 async fn handle_ws_connection(mut socket: WebSocket, state: AppState) {
-    // Send initial full snapshot immediately upon connect
     let initial = TorrentEvent::Snapshot {
         torrents: state.manager.list_torrents().await,
     };
@@ -533,7 +769,6 @@ pub fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> 
     let (start_s, end_s) = first_range.split_once('-')?;
 
     if start_s.is_empty() {
-        // Suffix range: bytes=-500
         let suffix = end_s.parse::<u64>().ok()?;
         if suffix == 0 {
             return None;
@@ -555,10 +790,6 @@ pub fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> 
         }
         Some((start, end))
     }
-}
-
-fn get_free_disk_bytes(_path: &std::path::Path) -> u64 {
-    0
 }
 
 #[cfg(test)]

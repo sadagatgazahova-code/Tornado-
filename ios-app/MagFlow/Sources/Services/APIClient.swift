@@ -27,8 +27,8 @@ final class APIClient {
         self.baseURLString = baseURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         self.apiToken = apiToken
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 60
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 90
         self.session = URLSession(configuration: cfg)
     }
 
@@ -141,6 +141,24 @@ final class APIClient {
         try await performVoid(try makeRequest(path: "/api/torrents/\(id)/recheck", method: "POST"))
     }
 
+    func reannounce(id: String) async throws {
+        try await performVoid(try makeRequest(path: "/api/torrents/\(id)/reannounce", method: "POST"))
+    }
+
+    func purgeCache(id: String) async throws -> PurgeCacheResponse {
+        try await perform(try makeRequest(path: "/api/torrents/\(id)/purge-cache", method: "POST"))
+    }
+
+    func addTrackersOrPeers(id: String, trackers: [String], peers: [String]) async throws -> AddTrackersResponse {
+        let payload: [String: Any] = [
+            "trackers": trackers,
+            "peers": peers
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let req = try makeRequest(path: "/api/torrents/\(id)/trackers", method: "POST", body: body)
+        return try await perform(req)
+    }
+
     func updateTorrentSettings(id: String, sequential: Bool?, selectedFiles: [Int]?) async throws -> TorrentDetail {
         var payload: [String: Any] = [:]
         if let sequential { payload["sequential"] = sequential }
@@ -166,10 +184,26 @@ final class APIClient {
         return try await perform(req)
     }
 
-    // MARK: - Authenticated Download & WebSocket URLs
+    // MARK: - Authenticated Download, Stream & WebSocket URLs
 
     func fileDownloadURL(torrentId: String, fileIndex: Int) -> URL? {
         var urlStr = "\(baseURLString)/api/torrents/\(torrentId)/files/\(fileIndex)/download"
+        if !apiToken.isEmpty, let encoded = apiToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            urlStr += "?token=\(encoded)"
+        }
+        return URL(string: urlStr)
+    }
+
+    func streamFileURL(torrentId: String, fileIndex: Int) -> URL? {
+        var urlStr = "\(baseURLString)/api/torrents/\(torrentId)/files/\(fileIndex)/download?inline=1"
+        if !apiToken.isEmpty, let encoded = apiToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            urlStr += "&token=\(encoded)"
+        }
+        return URL(string: urlStr)
+    }
+
+    func playlistM3uURL(torrentId: String) -> URL? {
+        var urlStr = "\(baseURLString)/api/torrents/\(torrentId)/playlist.m3u"
         if !apiToken.isEmpty, let encoded = apiToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
             urlStr += "?token=\(encoded)"
         }

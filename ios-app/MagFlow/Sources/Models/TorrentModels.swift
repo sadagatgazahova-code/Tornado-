@@ -1,9 +1,11 @@
 import Foundation
 
-// MARK: - Server DTOs (1:1 contract with rust-torrent-server)
+// MARK: - Server DTOs (1:1 contract with rust-torrent-server Zero-Disk Relay)
 
 enum TorrentStatus: String, Codable, Hashable {
     case fetchingMetadata = "fetching_metadata"
+    case ready
+    case streaming
     case checking
     case downloading
     case seeding
@@ -13,9 +15,11 @@ enum TorrentStatus: String, Codable, Hashable {
     var titleRu: String {
         switch self {
         case .fetchingMetadata: return "Поиск метаданных"
+        case .ready: return "Готов к прямой передаче"
+        case .streaming: return "Прямой поток (RAM)"
         case .checking: return "Проверка хэша"
-        case .downloading: return "Загрузка на сервер"
-        case .seeding: return "Готов к передаче"
+        case .downloading: return "Кэширование в RAM"
+        case .seeding: return "В RAM-кэше"
         case .paused: return "Пауза"
         case .error: return "Ошибка"
         }
@@ -41,6 +45,8 @@ struct TorrentSummary: Codable, Identifiable, Hashable {
     let fileCount: Int
     let addedAt: UInt64
     let error: String?
+    let ramCacheUsedBytes: UInt64
+    let activeStreams: Int
 
     enum CodingKeys: String, CodingKey {
         case id, name, status, progress, seeders, leechers, sequential, error
@@ -54,10 +60,36 @@ struct TorrentSummary: Codable, Identifiable, Hashable {
         case knownPeers = "known_peers"
         case fileCount = "file_count"
         case addedAt = "added_at"
+        case ramCacheUsedBytes = "ram_cache_used_bytes"
+        case activeStreams = "active_streams"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        status = (try? c.decode(TorrentStatus.self, forKey: .status)) ?? .ready
+        progress = try c.decodeIfPresent(Double.self, forKey: .progress) ?? 0
+        totalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalBytes) ?? 0
+        downloadedBytes = try c.decodeIfPresent(UInt64.self, forKey: .downloadedBytes) ?? 0
+        uploadedBytes = try c.decodeIfPresent(UInt64.self, forKey: .uploadedBytes) ?? 0
+        downloadBps = try c.decodeIfPresent(UInt64.self, forKey: .downloadBps) ?? 0
+        uploadBps = try c.decodeIfPresent(UInt64.self, forKey: .uploadBps) ?? 0
+        etaSecs = try c.decodeIfPresent(UInt64.self, forKey: .etaSecs)
+        activePeers = try c.decodeIfPresent(Int.self, forKey: .activePeers) ?? 0
+        knownPeers = try c.decodeIfPresent(Int.self, forKey: .knownPeers) ?? 0
+        seeders = try c.decodeIfPresent(UInt32.self, forKey: .seeders) ?? 0
+        leechers = try c.decodeIfPresent(UInt32.self, forKey: .leechers) ?? 0
+        sequential = try c.decodeIfPresent(Bool.self, forKey: .sequential) ?? true
+        fileCount = try c.decodeIfPresent(Int.self, forKey: .fileCount) ?? 0
+        addedAt = try c.decodeIfPresent(UInt64.self, forKey: .addedAt) ?? 0
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        ramCacheUsedBytes = try c.decodeIfPresent(UInt64.self, forKey: .ramCacheUsedBytes) ?? 0
+        activeStreams = try c.decodeIfPresent(Int.self, forKey: .activeStreams) ?? 0
     }
 
     var isReadyForPhone: Bool {
-        status == .seeding || progress >= 0.9999
+        fileCount > 0 && (status == .ready || status == .streaming || status == .seeding || status == .downloading)
     }
 }
 
@@ -70,6 +102,7 @@ struct TorrentFileInfo: Codable, Identifiable, Hashable {
     let progress: Double
     let selected: Bool
     let readyForIphone: Bool
+    let isMedia: Bool
 
     var id: Int { index }
 
@@ -77,6 +110,20 @@ struct TorrentFileInfo: Codable, Identifiable, Hashable {
         case index, path, name, length, progress, selected
         case downloadedBytes = "downloaded_bytes"
         case readyForIphone = "ready_for_iphone"
+        case isMedia = "is_media"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        index = try c.decode(Int.self, forKey: .index)
+        path = try c.decode(String.self, forKey: .path)
+        name = try c.decode(String.self, forKey: .name)
+        length = try c.decodeIfPresent(UInt64.self, forKey: .length) ?? 0
+        downloadedBytes = try c.decodeIfPresent(UInt64.self, forKey: .downloadedBytes) ?? 0
+        progress = try c.decodeIfPresent(Double.self, forKey: .progress) ?? 0
+        selected = try c.decodeIfPresent(Bool.self, forKey: .selected) ?? true
+        readyForIphone = try c.decodeIfPresent(Bool.self, forKey: .readyForIphone) ?? (length > 0)
+        isMedia = try c.decodeIfPresent(Bool.self, forKey: .isMedia) ?? false
     }
 }
 
@@ -129,6 +176,8 @@ struct TorrentDetail: Codable, Identifiable, Hashable {
     let fileCount: Int
     let addedAt: UInt64
     let error: String?
+    let ramCacheUsedBytes: UInt64
+    let activeStreams: Int
 
     let magnetUri: String
     let pieceCount: Int
@@ -152,11 +201,45 @@ struct TorrentDetail: Codable, Identifiable, Hashable {
         case knownPeers = "known_peers"
         case fileCount = "file_count"
         case addedAt = "added_at"
+        case ramCacheUsedBytes = "ram_cache_used_bytes"
+        case activeStreams = "active_streams"
         case magnetUri = "magnet_uri"
         case pieceCount = "piece_count"
         case pieceLength = "piece_length"
         case verifiedPieces = "verified_pieces"
         case pieceStates = "piece_states"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        status = (try? c.decode(TorrentStatus.self, forKey: .status)) ?? .ready
+        progress = try c.decodeIfPresent(Double.self, forKey: .progress) ?? 0
+        totalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalBytes) ?? 0
+        downloadedBytes = try c.decodeIfPresent(UInt64.self, forKey: .downloadedBytes) ?? 0
+        uploadedBytes = try c.decodeIfPresent(UInt64.self, forKey: .uploadedBytes) ?? 0
+        downloadBps = try c.decodeIfPresent(UInt64.self, forKey: .downloadBps) ?? 0
+        uploadBps = try c.decodeIfPresent(UInt64.self, forKey: .uploadBps) ?? 0
+        etaSecs = try c.decodeIfPresent(UInt64.self, forKey: .etaSecs)
+        activePeers = try c.decodeIfPresent(Int.self, forKey: .activePeers) ?? 0
+        knownPeers = try c.decodeIfPresent(Int.self, forKey: .knownPeers) ?? 0
+        seeders = try c.decodeIfPresent(UInt32.self, forKey: .seeders) ?? 0
+        leechers = try c.decodeIfPresent(UInt32.self, forKey: .leechers) ?? 0
+        sequential = try c.decodeIfPresent(Bool.self, forKey: .sequential) ?? true
+        fileCount = try c.decodeIfPresent(Int.self, forKey: .fileCount) ?? 0
+        addedAt = try c.decodeIfPresent(UInt64.self, forKey: .addedAt) ?? 0
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        ramCacheUsedBytes = try c.decodeIfPresent(UInt64.self, forKey: .ramCacheUsedBytes) ?? 0
+        activeStreams = try c.decodeIfPresent(Int.self, forKey: .activeStreams) ?? 0
+        magnetUri = try c.decodeIfPresent(String.self, forKey: .magnetUri) ?? ""
+        pieceCount = try c.decodeIfPresent(Int.self, forKey: .pieceCount) ?? 0
+        pieceLength = try c.decodeIfPresent(UInt32.self, forKey: .pieceLength) ?? 0
+        verifiedPieces = try c.decodeIfPresent(Int.self, forKey: .verifiedPieces) ?? 0
+        pieceStates = try c.decodeIfPresent([UInt8].self, forKey: .pieceStates) ?? []
+        files = try c.decodeIfPresent([TorrentFileInfo].self, forKey: .files) ?? []
+        peers = try c.decodeIfPresent([PeerSnapshot].self, forKey: .peers) ?? []
+        trackers = try c.decodeIfPresent([TrackerStatus].self, forKey: .trackers) ?? []
     }
 }
 
@@ -170,6 +253,10 @@ struct ServerHealth: Codable, Equatable {
     let totalUploadBps: UInt64
     let downloadDir: String
     let freeDiskBytes: UInt64
+    let zeroDiskMode: Bool
+    let ramCacheUsedBytes: UInt64
+    let ramCacheLimitBytes: UInt64
+    let activeStreams: Int
 
     enum CodingKeys: String, CodingKey {
         case status, version
@@ -180,6 +267,27 @@ struct ServerHealth: Codable, Equatable {
         case totalUploadBps = "total_upload_bps"
         case downloadDir = "download_dir"
         case freeDiskBytes = "free_disk_bytes"
+        case zeroDiskMode = "zero_disk_mode"
+        case ramCacheUsedBytes = "ram_cache_used_bytes"
+        case ramCacheLimitBytes = "ram_cache_limit_bytes"
+        case activeStreams = "active_streams"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = try c.decode(String.self, forKey: .status)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0"
+        uptimeSecs = try c.decodeIfPresent(UInt64.self, forKey: .uptimeSecs) ?? 0
+        dhtNodes = try c.decodeIfPresent(Int.self, forKey: .dhtNodes) ?? 0
+        activeTorrents = try c.decodeIfPresent(Int.self, forKey: .activeTorrents) ?? 0
+        totalDownloadBps = try c.decodeIfPresent(UInt64.self, forKey: .totalDownloadBps) ?? 0
+        totalUploadBps = try c.decodeIfPresent(UInt64.self, forKey: .totalUploadBps) ?? 0
+        downloadDir = try c.decodeIfPresent(String.self, forKey: .downloadDir) ?? "RAM"
+        freeDiskBytes = try c.decodeIfPresent(UInt64.self, forKey: .freeDiskBytes) ?? 0
+        zeroDiskMode = try c.decodeIfPresent(Bool.self, forKey: .zeroDiskMode) ?? true
+        ramCacheUsedBytes = try c.decodeIfPresent(UInt64.self, forKey: .ramCacheUsedBytes) ?? 0
+        ramCacheLimitBytes = try c.decodeIfPresent(UInt64.self, forKey: .ramCacheLimitBytes) ?? 67_108_864
+        activeStreams = try c.decodeIfPresent(Int.self, forKey: .activeStreams) ?? 0
     }
 }
 
@@ -190,6 +298,8 @@ struct ServerSettings: Codable, Equatable {
     var sequentialDefault: Bool
     var dhtEnabled: Bool
     var pexEnabled: Bool
+    var ramCacheMb: Int
+    var onDemandOnly: Bool
 
     enum CodingKeys: String, CodingKey {
         case maxDownloadBps = "max_download_bps"
@@ -198,6 +308,20 @@ struct ServerSettings: Codable, Equatable {
         case sequentialDefault = "sequential_default"
         case dhtEnabled = "dht_enabled"
         case pexEnabled = "pex_enabled"
+        case ramCacheMb = "ram_cache_mb"
+        case onDemandOnly = "on_demand_only"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        maxDownloadBps = try c.decodeIfPresent(UInt64.self, forKey: .maxDownloadBps) ?? 0
+        maxUploadBps = try c.decodeIfPresent(UInt64.self, forKey: .maxUploadBps) ?? 0
+        maxPeersPerTorrent = try c.decodeIfPresent(Int.self, forKey: .maxPeersPerTorrent) ?? 60
+        sequentialDefault = try c.decodeIfPresent(Bool.self, forKey: .sequentialDefault) ?? true
+        dhtEnabled = try c.decodeIfPresent(Bool.self, forKey: .dhtEnabled) ?? true
+        pexEnabled = try c.decodeIfPresent(Bool.self, forKey: .pexEnabled) ?? true
+        ramCacheMb = try c.decodeIfPresent(Int.self, forKey: .ramCacheMb) ?? 64
+        onDemandOnly = try c.decodeIfPresent(Bool.self, forKey: .onDemandOnly) ?? true
     }
 }
 
@@ -207,6 +331,28 @@ struct TorrentCreatedResponse: Codable {
 
 struct UpdateTorrentResponse: Codable {
     let torrent: TorrentDetail
+}
+
+struct AddTrackersResponse: Codable {
+    let ok: Bool
+    let addedTrackers: Int
+    let addedPeers: Int
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case addedTrackers = "added_trackers"
+        case addedPeers = "added_peers"
+    }
+}
+
+struct PurgeCacheResponse: Codable {
+    let ok: Bool
+    let freedBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case freedBytes = "freed_bytes"
+    }
 }
 
 // MARK: - WebSocket Event Envelope

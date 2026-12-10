@@ -11,6 +11,13 @@ pub struct BlockRequest {
     pub length: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct StreamWindow {
+    pub current_piece: usize,
+    pub end_piece: usize,
+    pub tail_hint_piece: Option<usize>,
+}
+
 #[derive(Debug)]
 struct PieceBuffer {
     data: Vec<u8>,
@@ -42,25 +49,34 @@ impl PieceBuffer {
     }
 }
 
-/// High-speed piece and block scheduler with Rarest-First, Sequential/Streaming,
-/// Selective File Download, and Endgame modes.
+/// On-demand stream-first piece and block scheduler for Zero-Disk BitTorrent Relay.
+/// Prioritizes live HTTP stream & Range cursors so pieces flow straight from BitTorrent peers
+/// through RAM to the iPhone/Android client with zero pre-downloading to server disk.
 pub struct PieceScheduler {
     meta: TorrentMetainfo,
     pub sequential: bool,
+    pub on_demand_only: bool,
     pub selected_files: Vec<bool>,
     wanted_pieces: Vec<bool>,
-    verified_pieces: Vec<bool>,
+    /// Pieces currently present and verified in RAM cache.
+    cached_pieces: Vec<bool>,
+    /// Pieces that have been verified & streamed at least once during this session.
+    ever_verified_pieces: Vec<bool>,
     active_pieces: HashMap<usize, PieceBuffer>,
     peer_bitfields: HashMap<SocketAddr, Vec<bool>>,
     piece_availability: Vec<u32>,
-    verified_bytes: u64,
+    /// Live HTTP download / video stream cursors keyed by stream ID.
+    stream_windows: HashMap<u64, StreamWindow>,
+    lookahead_pieces: usize,
 }
 
 impl PieceScheduler {
     pub fn new(
         meta: TorrentMetainfo,
         sequential: bool,
+        on_demand_only: bool,
         selected_indices: Option<Vec<usize>>,
+        ram_cache_bytes: usize,
     ) -> Self {
         let file_count = meta.files.len();
         let mut selected_files = vec![true; file_count];
@@ -75,31 +91,85 @@ impl PieceScheduler {
             }
         }
 
+        let piece_len = (meta.piece_length as usize).max(16 * 1024);
+        // Pre-fetch up to half the RAM cache budget ahead of each live stream cursor (clamped 4..=48 pieces)
+        let lookahead_pieces = ((ram_cache_bytes / 2) / piece_len).clamp(4, 48);
         let piece_count = meta.pieces.len();
+
         let mut sched = Self {
             meta,
             sequential,
+            on_demand_only,
             selected_files,
             wanted_pieces: vec![true; piece_count],
-            verified_pieces: vec![false; piece_count],
+            cached_pieces: vec![false; piece_count],
+            ever_verified_pieces: vec![false; piece_count],
             active_pieces: HashMap::new(),
             peer_bitfields: HashMap::new(),
             piece_availability: vec![0; piece_count],
-            verified_bytes: 0,
+            stream_windows: HashMap::new(),
+            lookahead_pieces,
         };
         sched.recompute_wanted_pieces();
         sched
     }
 
-    pub fn set_verified_bitmap(&mut self, verified: Vec<bool>) {
-        self.verified_pieces = verified;
-        self.active_pieces.clear();
-        self.verified_bytes = 0;
-        for (idx, &done) in self.verified_pieces.iter().enumerate() {
-            if done {
-                self.verified_bytes += self.meta.piece_size(idx) as u64;
+    pub fn update_cache_budget(&mut self, ram_cache_bytes: usize) {
+        let piece_len = (self.meta.piece_length as usize).max(16 * 1024);
+        self.lookahead_pieces = ((ram_cache_bytes / 2) / piece_len).clamp(4, 48);
+    }
+
+    pub fn register_stream(
+        &mut self,
+        stream_id: u64,
+        start_piece: usize,
+        end_piece: usize,
+        tail_hint_piece: Option<usize>,
+    ) {
+        let max_idx = self.meta.pieces.len().saturating_sub(1);
+        self.stream_windows.insert(
+            stream_id,
+            StreamWindow {
+                current_piece: start_piece.min(max_idx),
+                end_piece: end_piece.min(max_idx),
+                tail_hint_piece: tail_hint_piece.map(|p| p.min(max_idx)),
+            },
+        );
+    }
+
+    pub fn advance_stream(&mut self, stream_id: u64, next_piece: usize) {
+        let max_idx = self.meta.pieces.len().saturating_sub(1);
+        if let Some(w) = self.stream_windows.get_mut(&stream_id) {
+            w.current_piece = next_piece.min(max_idx);
+        }
+    }
+
+    pub fn unregister_stream(&mut self, stream_id: u64) {
+        self.stream_windows.remove(&stream_id);
+        if self.on_demand_only && self.stream_windows.is_empty() {
+            // Stop assembling pieces that are no longer needed by any active client stream
+            self.active_pieces.clear();
+        }
+    }
+
+    pub fn active_stream_count(&self) -> usize {
+        self.stream_windows.len()
+    }
+
+    /// Returns the set of piece indices currently protected by active HTTP streams
+    /// (current piece + lookahead window), preventing premature RAM cache eviction.
+    pub fn protected_pieces(&self) -> HashSet<usize> {
+        let mut set = HashSet::new();
+        for w in self.stream_windows.values() {
+            let lookahead_end = (w.current_piece + self.lookahead_pieces).min(w.end_piece);
+            for p in w.current_piece..=lookahead_end {
+                set.insert(p);
+            }
+            if let Some(tail) = w.tail_hint_piece {
+                set.insert(tail);
             }
         }
+        set
     }
 
     pub fn set_selected_files(&mut self, indices: &[usize]) {
@@ -110,9 +180,6 @@ impl PieceScheduler {
             }
         }
         self.recompute_wanted_pieces();
-        // Drop active buffers for newly deselected pieces
-        self.active_pieces
-            .retain(|&piece_idx, _| self.wanted_pieces.get(piece_idx).copied().unwrap_or(false));
     }
 
     fn recompute_wanted_pieces(&mut self) {
@@ -178,11 +245,35 @@ impl PieceScheduler {
         }
     }
 
-    pub fn is_complete(&self) -> bool {
+    /// True if there is at least one piece we currently want to pull from peers.
+    pub fn needs_any_piece(&self) -> bool {
+        if !self.stream_windows.is_empty() {
+            for w in self.stream_windows.values() {
+                let end = (w.current_piece + self.lookahead_pieces).min(w.end_piece);
+                for p in w.current_piece..=end {
+                    if !self.cached_pieces[p] {
+                        return true;
+                    }
+                }
+                if let Some(tail) = w.tail_hint_piece {
+                    if !self.cached_pieces[tail] {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if self.on_demand_only {
+            return false;
+        }
         self.wanted_pieces
             .iter()
             .enumerate()
-            .all(|(i, &wanted)| !wanted || self.verified_pieces[i])
+            .any(|(i, &w)| w && !self.cached_pieces[i])
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.needs_any_piece() && !self.on_demand_only
     }
 
     pub fn wanted_total_bytes(&self) -> u64 {
@@ -198,7 +289,7 @@ impl PieceScheduler {
         self.wanted_pieces
             .iter()
             .enumerate()
-            .filter(|(i, &w)| w && self.verified_pieces[*i])
+            .filter(|(i, &w)| w && self.ever_verified_pieces[*i])
             .map(|(i, _)| self.meta.piece_size(i) as u64)
             .sum()
     }
@@ -217,7 +308,7 @@ impl PieceScheduler {
         let file_start = file.offset;
         let file_end = file.offset + file.length;
         for p in start..=end {
-            if self.verified_pieces[p] {
+            if self.ever_verified_pieces[p] {
                 let p_start = (p as u64) * (self.meta.piece_length as u64);
                 let p_end = p_start + (self.meta.piece_size(p) as u64);
                 let overlap_start = p_start.max(file_start);
@@ -231,17 +322,19 @@ impl PieceScheduler {
         (verified, pct.clamp(0.0, 1.0))
     }
 
-    /// Compact piece state array for the iOS piece map canvas:
-    /// `0` = missing, `1` = downloading, `2` = verified, `3` = skipped (not selected).
+    /// Piece map state for UI canvas:
+    /// `0` = not yet fetched, `1` = actively streaming/downloading, `2` = cached in RAM / streamed, `3` = skipped.
     pub fn piece_states(&self) -> Vec<u8> {
         (0..self.meta.pieces.len())
             .map(|i| {
-                if self.verified_pieces[i] {
+                if self.cached_pieces[i] {
+                    2
+                } else if self.active_pieces.contains_key(&i) {
+                    1
+                } else if self.ever_verified_pieces[i] {
                     2
                 } else if !self.wanted_pieces[i] {
                     3
-                } else if self.active_pieces.contains_key(&i) {
-                    1
                 } else {
                     0
                 }
@@ -249,11 +342,10 @@ impl PieceScheduler {
             .collect()
     }
 
-    /// Encodes our verified pieces into a BitTorrent Bitfield message payload.
     pub fn our_bitfield(&self) -> Vec<u8> {
         let byte_len = self.meta.pieces.len().div_ceil(8);
         let mut out = vec![0u8; byte_len];
-        for (idx, &done) in self.verified_pieces.iter().enumerate() {
+        for (idx, &done) in self.cached_pieces.iter().enumerate() {
             if done {
                 out[idx / 8] |= 1 << (7 - (idx % 8));
             }
@@ -261,7 +353,8 @@ impl PieceScheduler {
         out
     }
 
-    /// Picks up to `max_requests` 16 KiB block requests for a given unchoked peer.
+    /// Picks up to `max_requests` 16 KiB block requests for an unchoked peer,
+    /// strictly prioritizing active HTTP stream cursors first!
     pub fn next_requests_for_peer(
         &mut self,
         peer: &SocketAddr,
@@ -272,74 +365,34 @@ impl PieceScheduler {
             return Vec::new();
         };
 
+        let priority_list = self.build_priority_piece_list(peer_has);
+        if priority_list.is_empty() {
+            return Vec::new();
+        }
+
         let now = Instant::now();
-        let stale_timeout = Duration::from_secs(12);
+        let stale_timeout = Duration::from_secs(6);
+        // Use endgame duplication for urgent cursor pieces (first 2 pieces in priority list) so seeks/starts never stall!
+        let urgent_set: HashSet<usize> = priority_list.iter().take(2).copied().collect();
         let mut requests = Vec::with_capacity(max_requests);
 
-        // Determine if we are in Endgame mode (<= 4 remaining unverified wanted pieces)
-        let remaining_wanted = self
-            .wanted_pieces
-            .iter()
-            .enumerate()
-            .filter(|(i, &w)| w && !self.verified_pieces[*i])
-            .count();
-        let endgame = remaining_wanted <= 4;
-
-        // 1. Prioritize filling blocks of already-active pieces so pieces complete & verify fast.
-        let mut active_indices: Vec<usize> = self.active_pieces.keys().copied().collect();
-        active_indices.sort_unstable();
-        for piece_idx in active_indices {
+        for piece_idx in priority_list {
             if requests.len() >= max_requests {
                 break;
             }
-            if !peer_has.get(piece_idx).copied().unwrap_or(false) {
-                continue;
-            }
-            if let Some(buf) = self.active_pieces.get_mut(&piece_idx) {
-                for b_idx in 0..buf.block_count {
-                    if requests.len() >= max_requests {
-                        break;
-                    }
-                    if buf.received_blocks[b_idx] {
-                        continue;
-                    }
-                    let (begin, length) = buf.block_bounds(b_idx);
-                    let req = BlockRequest {
-                        piece: piece_idx as u32,
-                        begin,
-                        length,
-                    };
-                    if already_in_flight_on_peer.contains(&req) {
-                        continue;
-                    }
-                    let recently_requested = buf
-                        .in_flight
-                        .get(&begin)
-                        .map(|t| now.duration_since(*t) < stale_timeout)
-                        .unwrap_or(false);
-                    if recently_requested && !endgame {
-                        continue;
-                    }
-                    buf.in_flight.insert(begin, now);
-                    requests.push(req);
-                }
-            }
-        }
-
-        // 2. Start new pieces if pipeline still has room.
-        while requests.len() < max_requests {
-            let next_piece = self.pick_new_piece_for_peer(peer_has);
-            let Some(piece_idx) = next_piece else {
-                break;
-            };
+            let is_urgent = urgent_set.contains(&piece_idx);
             let piece_size = self.meta.piece_size(piece_idx);
             let buf = self
                 .active_pieces
                 .entry(piece_idx)
                 .or_insert_with(|| PieceBuffer::new(piece_size));
+
             for b_idx in 0..buf.block_count {
                 if requests.len() >= max_requests {
                     break;
+                }
+                if buf.received_blocks[b_idx] {
+                    continue;
                 }
                 let (begin, length) = buf.block_bounds(b_idx);
                 let req = BlockRequest {
@@ -347,44 +400,84 @@ impl PieceScheduler {
                     begin,
                     length,
                 };
-                if !already_in_flight_on_peer.contains(&req) {
-                    buf.in_flight.insert(begin, now);
-                    requests.push(req);
+                if already_in_flight_on_peer.contains(&req) {
+                    continue;
                 }
+                let recently_requested = buf
+                    .in_flight
+                    .get(&begin)
+                    .map(|t| now.duration_since(*t) < stale_timeout)
+                    .unwrap_or(false);
+                if recently_requested && !is_urgent {
+                    continue;
+                }
+                buf.in_flight.insert(begin, now);
+                requests.push(req);
             }
         }
 
         requests
     }
 
-    fn pick_new_piece_for_peer(&self, peer_has: &[bool]) -> Option<usize> {
+    fn build_priority_piece_list(&self, peer_has: &[bool]) -> Vec<usize> {
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Live HTTP stream cursors (strictly in playback/transfer order!)
+        if !self.stream_windows.is_empty() {
+            // Round-robin across concurrent streams so parallel Range streams progress evenly!
+            let windows: Vec<&StreamWindow> = self.stream_windows.values().collect();
+            for offset in 0..=self.lookahead_pieces {
+                for w in &windows {
+                    let p = w.current_piece + offset;
+                    if p <= w.end_piece
+                        && p < self.meta.pieces.len()
+                        && !self.cached_pieces[p]
+                        && peer_has.get(p).copied().unwrap_or(false)
+                        && seen.insert(p)
+                    {
+                        ordered.push(p);
+                    }
+                }
+            }
+            // Tail hint piece (e.g. MP4 moov atom / MKV cues at end of video file)
+            for w in &windows {
+                if let Some(tail) = w.tail_hint_piece {
+                    if !self.cached_pieces[tail]
+                        && peer_has.get(tail).copied().unwrap_or(false)
+                        && seen.insert(tail)
+                    {
+                        ordered.push(tail);
+                    }
+                }
+            }
+            return ordered;
+        }
+
+        // 2. If strictly on-demand relay and no client is reading right now, don't pre-download anything!
+        if self.on_demand_only {
+            return ordered;
+        }
+
+        // 3. Background prefetch mode (only when user disables on_demand_only)
         let mut candidates: Vec<(usize, u32)> = (0..self.meta.pieces.len())
             .filter(|&i| {
                 self.wanted_pieces[i]
-                    && !self.verified_pieces[i]
-                    && !self.active_pieces.contains_key(&i)
+                    && !self.cached_pieces[i]
                     && peer_has.get(i).copied().unwrap_or(false)
             })
             .map(|i| (i, self.piece_availability[i]))
             .collect();
 
-        if candidates.is_empty() {
-            return None;
-        }
-        if self.sequential {
-            // Sequential / Streaming mode: strictly lowest piece index first
-            candidates.first().map(|(idx, _)| *idx)
-        } else {
-            // Rarest-first piece selection for optimal swarm health & speed
+        if !self.sequential {
             candidates.sort_by_key(|&(idx, avail)| (avail, idx));
-            candidates.first().map(|(idx, _)| *idx)
         }
+        ordered.extend(candidates.into_iter().take(self.lookahead_pieces).map(|(i, _)| i));
+        ordered
     }
 
-    /// Records a received block. If the full piece is now assembled, returns `Some((piece_idx, full_piece_bytes))`
-    /// ready for SHA-1 verification and disk writing.
     pub fn record_block(&mut self, piece_idx: usize, begin: u32, block: &[u8]) -> Option<Vec<u8>> {
-        if self.verified_pieces.get(piece_idx).copied().unwrap_or(true) {
+        if self.cached_pieces.get(piece_idx).copied().unwrap_or(true) {
             return None;
         }
         let buf = self.active_pieces.get_mut(&piece_idx)?;
@@ -409,29 +502,36 @@ impl PieceScheduler {
         }
     }
 
-    pub fn mark_piece_verified(&mut self, piece_idx: usize) {
-        if let Some(slot) = self.verified_pieces.get_mut(piece_idx) {
-            if !*slot {
-                *slot = true;
-                self.verified_bytes += self.meta.piece_size(piece_idx) as u64;
-            }
+    pub fn mark_piece_cached(&mut self, piece_idx: usize) {
+        if let Some(slot) = self.cached_pieces.get_mut(piece_idx) {
+            *slot = true;
+        }
+        if let Some(slot) = self.ever_verified_pieces.get_mut(piece_idx) {
+            *slot = true;
         }
         self.active_pieces.remove(&piece_idx);
     }
 
-    /// Releases an in-flight block when a peer rejects or disconnects.
+    pub fn mark_pieces_evicted(&mut self, evicted: &[usize]) {
+        for &p in evicted {
+            if let Some(slot) = self.cached_pieces.get_mut(p) {
+                *slot = false;
+            }
+        }
+    }
+
     pub fn release_request(&mut self, req: BlockRequest) {
         if let Some(buf) = self.active_pieces.get_mut(&(req.piece as usize)) {
             buf.in_flight.remove(&req.begin);
         }
     }
 
-    pub fn has_verified_piece(&self, piece_idx: usize) -> bool {
-        self.verified_pieces.get(piece_idx).copied().unwrap_or(false)
+    pub fn has_cached_piece(&self, piece_idx: usize) -> bool {
+        self.cached_pieces.get(piece_idx).copied().unwrap_or(false)
     }
 
     pub fn verified_count(&self) -> usize {
-        self.verified_pieces.iter().filter(|&&v| v).count()
+        self.ever_verified_pieces.iter().filter(|&&v| v).count()
     }
 }
 
@@ -441,30 +541,22 @@ mod tests {
     use crate::protocol::metainfo::build_single_file_info_bytes;
 
     #[test]
-    fn sequential_vs_rarest_first_selection() {
-        let data = vec![0x55u8; 64 * 1024]; // 4 pieces of 16 KiB
+    fn on_demand_stream_cursor_prioritizes_exact_seek_piece() {
+        let data = vec![0x55u8; 16 * 16 * 1024]; // 16 pieces of 16 KiB
         let (raw, hash) = build_single_file_info_bytes("video.mp4", &data, 16 * 1024);
         let meta = TorrentMetainfo::from_info_bytes(&raw, Some(hash)).unwrap();
+        let peer: SocketAddr = "10.0.0.1:6881".parse().unwrap();
 
-        let p1: SocketAddr = "10.0.0.1:6881".parse().unwrap();
-        let p2: SocketAddr = "10.0.0.2:6881".parse().unwrap();
+        let mut sched = PieceScheduler::new(meta, true, true, None, 4 * 1024 * 1024);
+        sched.set_peer_have_all(peer);
 
-        // Rarest-first: p1 has all 4 pieces, p2 only has pieces 0, 1, 2 -> piece 3 is rarest (avail=1)
-        let mut rarest = PieceScheduler::new(meta.clone(), false, None);
-        rarest.set_peer_have_all(p1);
-        rarest.peer_have(p2, 0);
-        rarest.peer_have(p2, 1);
-        rarest.peer_have(p2, 2);
-        let reqs = rarest.next_requests_for_peer(&p1, &HashSet::new(), 1);
-        assert_eq!(reqs[0].piece, 3);
+        // With no active client stream in on-demand mode, 0 pieces are requested
+        assert!(sched.next_requests_for_peer(&peer, &HashSet::new(), 4).is_empty());
 
-        // Sequential: always picks piece 0 first regardless of rarity
-        let mut seq = PieceScheduler::new(meta, true, None);
-        seq.set_peer_have_all(p1);
-        seq.peer_have(p2, 0);
-        seq.peer_have(p2, 1);
-        seq.peer_have(p2, 2);
-        let reqs = seq.next_requests_for_peer(&p1, &HashSet::new(), 1);
-        assert_eq!(reqs[0].piece, 0);
+        // Client seeks directly to piece 10 -> scheduler immediately requests piece 10 first!
+        sched.register_stream(1, 10, 15, Some(15));
+        let reqs = sched.next_requests_for_peer(&peer, &HashSet::new(), 2);
+        assert_eq!(reqs[0].piece, 10);
+        assert_eq!(reqs[1].piece, 11);
     }
 }

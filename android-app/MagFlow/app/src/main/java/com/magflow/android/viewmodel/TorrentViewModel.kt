@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.magflow.android.data.ApiClient
 import com.magflow.android.data.DirectDownloadManager
+import com.magflow.android.model.Formatters
 import com.magflow.android.model.LocalTransfer
 import com.magflow.android.model.ServerHealth
 import com.magflow.android.model.ServerProfile
@@ -45,7 +46,7 @@ data class MagFlowUiState(
     val torrents: List<TorrentSummary> = emptyList(),
     val transfers: Map<String, LocalTransfer> = emptyMap(),
     val sharedFiles: List<SharedFileItem> = emptyList(),
-    val autoDownloadToPhone: Boolean = true,
+    val autoDownloadToPhone: Boolean = false,
     val turboParallelTransfer: Boolean = true,
     val detectedClipboardMagnet: String? = null,
     val pendingMagnetForSheet: String = "",
@@ -60,6 +61,12 @@ data class MagFlowUiState(
 
     val totalUploadBps: Long
         get() = torrents.sumOf { it.uploadBps }
+
+    val totalRamCacheBytes: Long
+        get() = torrents.sumOf { it.ramCacheUsedBytes }
+
+    val totalActiveStreams: Int
+        get() = torrents.sumOf { it.activeStreams }
 
     val activePhoneTransfers: List<LocalTransfer>
         get() = transfers.values.filter { it.state == TransferState.DOWNLOADING }
@@ -114,7 +121,7 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 profiles = profiles,
                 activeProfileId = activeId,
-                autoDownloadToPhone = prefs.getBoolean("pref_auto_dl", true),
+                autoDownloadToPhone = prefs.getBoolean("pref_auto_dl", false),
                 turboParallelTransfer = prefs.getBoolean("pref_turbo", true)
             )
         }
@@ -230,18 +237,19 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 "metadata_ready" -> {
-                    val name = obj["name"]?.jsonPrimitive?.content ?: ""
-                    showMessage("Метаданные получены: $name")
-                }
-                "completed" -> {
                     val id = obj["id"]?.jsonPrimitive?.content ?: return
                     val name = obj["name"]?.jsonPrimitive?.content ?: ""
-                    showMessage("Сервер завершил: $name")
+                    showMessage("Готов к прямой загрузке: $name")
+                    // In Zero-Disk Live Relay, we can start streaming straight to phone immediately!
                     if ((_uiState.value.autoDownloadToPhone || autoDownloadQueued.contains(id)) &&
                         autoDownloadedDone.add(id)
                     ) {
                         pullTorrentToPhone(id)
                     }
+                }
+                "completed" -> {
+                    val name = obj["name"]?.jsonPrimitive?.content ?: ""
+                    showMessage("В RAM-кэше: $name")
                 }
                 "removed" -> {
                     val id = obj["id"]?.jsonPrimitive?.content ?: return
@@ -299,7 +307,10 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
                     val list = if (st.torrents.any { it.id == created.id }) st.torrents else listOf(created) + st.torrents
                     st.copy(torrents = list, detectedClipboardMagnet = null, showAddMagnetSheet = false)
                 }
-                showMessage("Отправлено на сервер: ${created.name}")
+                showMessage("Подключено к рою: ${created.name}")
+                if (autoPull && created.isReadyForPhone && autoDownloadedDone.add(created.id)) {
+                    pullTorrentToPhone(created.id)
+                }
                 onDone(null)
             } catch (e: Exception) {
                 onDone(e.localizedMessage ?: "Ошибка отправки")
@@ -321,7 +332,10 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
                     val list = if (st.torrents.any { it.id == created.id }) st.torrents else listOf(created) + st.torrents
                     st.copy(torrents = list, showAddMagnetSheet = false)
                 }
-                showMessage("Торрент загружен: ${created.name}")
+                showMessage("Торрент готов к передаче: ${created.name}")
+                if (autoPull && autoDownloadedDone.add(created.id)) {
+                    pullTorrentToPhone(created.id)
+                }
                 onDone(null)
             } catch (e: Exception) {
                 onDone(e.localizedMessage ?: "Ошибка загрузки .torrent")
@@ -344,8 +358,42 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
             val client = currentApiClient() ?: return@launch
             runCatching {
                 client.recheck(id)
-                showMessage("Запущена проверка SHA-1")
+                showMessage("Статус обновлён")
             }
+        }
+    }
+
+    fun reannounce(id: String) {
+        viewModelScope.launch {
+            val client = currentApiClient() ?: return@launch
+            runCatching {
+                client.reannounce(id)
+                showMessage("Запрошены свежие пиры у трекеров и DHT")
+            }.onFailure { showMessage(it.localizedMessage ?: "Ошибка обновления трекеров") }
+        }
+    }
+
+    fun purgeCache(id: String) {
+        viewModelScope.launch {
+            val client = currentApiClient() ?: return@launch
+            runCatching {
+                val res = client.purgeCache(id)
+                showMessage("RAM-кэш очищен: освобождено ${Formatters.bytes(res.freedBytes)}")
+            }.onFailure { showMessage(it.localizedMessage ?: "Ошибка очистки RAM") }
+        }
+    }
+
+    fun addTrackersOrPeers(id: String, rawText: String, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            val client = currentApiClient() ?: return@launch
+            val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val trackers = lines.filter { it.startsWith("udp://") || it.startsWith("http://") || it.startsWith("https://") }
+            val peers = lines.filter { !it.contains("://") && it.contains(":") }
+            runCatching {
+                val res = client.addTrackersOrPeers(id, trackers, peers)
+                showMessage("Добавлено трекеров: ${res.addedTrackers}, пиров: ${res.addedPeers}")
+                onDone()
+            }.onFailure { showMessage(it.localizedMessage ?: "Ошибка добавления") }
         }
     }
 
@@ -369,7 +417,7 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
             runCatching {
                 client.deleteTorrent(id, deleteFilesOnServer)
                 _uiState.update { st -> st.copy(torrents = st.torrents.filterNot { it.id == id }) }
-                showMessage("Торрент удалён")
+                showMessage("Торрент удалён из релея")
             }.onFailure { showMessage(it.localizedMessage ?: "Ошибка удаления") }
         }
     }
@@ -380,11 +428,17 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
             runCatching { client.updateSettings(settings) }
                 .onSuccess { updated ->
                     _uiState.update { it.copy(serverSettings = updated) }
-                    showMessage("Настройки сервера сохранены")
+                    showMessage("Настройки сервера применены")
                 }
                 .onFailure { showMessage(it.localizedMessage ?: "Ошибка сохранения") }
         }
     }
+
+    fun streamUrlForFile(torrentId: String, fileIndex: Int): String? =
+        currentApiClient()?.streamFileUrl(torrentId, fileIndex)
+
+    fun playlistUrlForTorrent(torrentId: String): String? =
+        currentApiClient()?.playlistM3uUrl(torrentId)
 
     fun downloadFileToPhone(torrentId: String, file: TorrentFileInfo) {
         val client = currentApiClient() ?: return
@@ -406,7 +460,16 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
                 showMessage("Сохранено в Загрузки/MagFlow: ${file.name}")
             }
         )
-        showMessage("Передача на телефон: ${file.name}")
+        showMessage("Прямая загрузка на телефон: ${file.name}")
+    }
+
+    fun downloadSelectedFilesToPhone(torrentId: String, files: List<TorrentFileInfo>) {
+        val selected = files.filter { it.selected && it.length > 0 }
+        if (selected.isEmpty()) {
+            showMessage("Нет выбранных файлов")
+            return
+        }
+        selected.forEach { downloadFileToPhone(torrentId, it) }
     }
 
     fun downloadArchiveToPhone(torrentId: String, torrentName: String) {
@@ -426,16 +489,16 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
             },
             onCompleted = {
                 refreshSharedFiles()
-                showMessage("Архив сохранён в Загрузки/MagFlow")
+                showMessage("ZIP-архив сохранён в Загрузки/MagFlow")
             }
         )
-        showMessage("Скачивание архива...")
+        showMessage("Потоковая сборка ZIP прямо на телефон...")
     }
 
     fun pullTorrentToPhone(torrentId: String) {
         viewModelScope.launch {
             val detail = fetchDetail(torrentId) ?: return@launch
-            val ready = detail.files.filter { it.selected && it.readyForPhone }
+            val ready = detail.files.filter { it.selected && it.length > 0 }
             when {
                 ready.size == 1 -> downloadFileToPhone(torrentId, ready.first())
                 ready.size in 2..5 -> ready.forEach { downloadFileToPhone(torrentId, it) }

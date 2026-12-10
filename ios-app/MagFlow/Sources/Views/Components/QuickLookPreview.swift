@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import QuickLook
 import SwiftUI
 import UIKit
@@ -39,4 +41,25 @@ struct ShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+struct LiveStreamPlayerSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        let player = AVPlayer(url: url)
+        player.automaticallyWaitsToMinimizeStalling = true
+        controller.player = player
+        controller.allowsPictureInPicturePlayback = true
+        player.play()
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
+        uiViewController.player?.pause()
+        uiViewController.player = nil
+    }
 }
