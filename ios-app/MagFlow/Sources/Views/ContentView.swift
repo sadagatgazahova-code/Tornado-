@@ -53,10 +53,22 @@ struct ContentView: View {
             AddMagnetSheet(initialMagnet: store.pendingMagnetForSheet)
         }
         .fullScreenCover(item: $bindableStore.activeCinemaRequest) { request in
+            let activeTorrentId = request.playlist.indices.contains(request.startIndex)
+                ? request.playlist[request.startIndex].torrentId
+                : request.playlist.first?.torrentId
+            let liveTorrent = activeTorrentId.flatMap { tid in store.torrents.first(where: { $0.id == tid }) }
             CinemaPlayerView(
                 request: request,
+                liveTorrent: liveTorrent,
+                isSwitchingQuality: store.preparingInstantWatchTitle != null,
                 loadSavedPosition: { id in store.loadPlaybackPosition(mediaId: id) },
                 savePosition: { id, secs in store.savePlaybackPosition(mediaId: id, seconds: secs) },
+                onSwitchQuality: { variant, secs in
+                    Task { await store.switchQualityVariant(variant, resumeSeconds: secs) }
+                },
+                onReannounce: { tid in
+                    Task { await store.reannounce(id: tid) }
+                },
                 onClose: { store.activeCinemaRequest = nil }
             )
         }

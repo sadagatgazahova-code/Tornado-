@@ -29,11 +29,19 @@ struct TrackerSearchView: View {
         let base: [TrackerSearchResult]
         switch qualityFilter {
         case "4K":
-            base = store.searchResults.filter { $0.badges.contains("4K") || $0.title.localizedCaseInsensitiveContains("2160") }
+            base = store.searchResults.filter { $0.badges.contains("4K") || $0.badges.contains("8K") || $0.title.localizedCaseInsensitiveContains("2160") }
+        case "1440p":
+            base = store.searchResults.filter { $0.badges.contains("1440p") || $0.title.localizedCaseInsensitiveContains("1440") }
         case "1080p":
             base = store.searchResults.filter { $0.badges.contains("1080p") || $0.title.localizedCaseInsensitiveContains("1080") }
+        case "720p":
+            base = store.searchResults.filter { $0.badges.contains("720p") || $0.title.localizedCaseInsensitiveContains("720") }
+        case "480p":
+            base = store.searchResults.filter { $0.badges.contains("480p") || $0.badges.contains("360p") || $0.title.localizedCaseInsensitiveContains("480") || $0.title.localizedCaseInsensitiveContains("DVDRip") }
         case "HDR":
             base = store.searchResults.filter { $0.badges.contains("HDR") || $0.badges.contains("DV") }
+        case "HEVC":
+            base = store.searchResults.filter { $0.badges.contains("HEVC") || $0.badges.contains("AV1") || $0.title.localizedCaseInsensitiveContains("HEVC") || $0.title.localizedCaseInsensitiveContains("x265") }
         default:
             base = store.searchResults
         }
@@ -90,7 +98,7 @@ struct TrackerSearchView: View {
                     HStack(spacing: 8) {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                ForEach(["Все", "4K", "1080p", "HDR"], id: \.self) { tag in
+                                ForEach(["Все", "4K", "1440p", "1080p", "720p", "480p", "HDR", "HEVC"], id: \.self) { tag in
                                     Button {
                                         qualityFilter = tag
                                     } label: {

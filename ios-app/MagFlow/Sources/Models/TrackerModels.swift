@@ -159,24 +159,167 @@ struct CinemaPlaylistItem: Identifiable, Hashable {
     let sizeBytes: UInt64
 }
 
+struct CinemaQualityVariant: Identifiable, Hashable {
+    let id: String
+    let qualityLabel: String
+    let resolutionHeight: Int
+    let title: String
+    let magnetUri: String
+    let sizeBytes: UInt64
+    let sizeFormatted: String
+    let seeders: Int
+    let trackerName: String
+    let badges: [String]
+}
+
 struct CinemaPlaybackRequest: Identifiable, Hashable {
     let id = UUID()
     let playlist: [CinemaPlaylistItem]
     let startIndex: Int
+    let qualityVariants: [CinemaQualityVariant]
+    let activeQualityId: String?
+    let initialSeekSeconds: Double
+
+    init(
+        playlist: [CinemaPlaylistItem],
+        startIndex: Int = 0,
+        qualityVariants: [CinemaQualityVariant] = [],
+        activeQualityId: String? = nil,
+        initialSeekSeconds: Double = 0
+    ) {
+        self.playlist = playlist
+        self.startIndex = startIndex
+        self.qualityVariants = qualityVariants
+        self.activeQualityId = activeQualityId
+        self.initialSeekSeconds = initialSeekSeconds
+    }
+}
+
+enum MagnetBooster {
+    private static let publicTrackers: [String] = [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "udp://opentor.net:6969/announce",
+        "udp://tracker.cyberia.is:6969/announce",
+        "udp://tracker.moeking.me:6969/announce",
+        "https://tracker.tamersunion.org:443/announce",
+        "http://retracker.local/announce"
+    ]
+
+    static func boost(_ rawMagnet: String) -> String {
+        let trimmed = rawMagnet.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("magnet:") else { return trimmed }
+        let lower = trimmed.lowercased()
+        var out = trimmed
+        for tr in publicTrackers {
+            let encoded = tr.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? tr
+            if !lower.contains(tr.lowercased()) && !lower.contains(encoded.lowercased()) {
+                out += "&tr=\(encoded)"
+            }
+        }
+        return out
+    }
+}
+
+func detectResolutionHeight(title: String, explicitQuality: String = "") -> Int {
+    let upper = "\(title) \(explicitQuality)".uppercased()
+    if upper.contains("4320") || upper.contains("8K") { return 4320 }
+    if upper.contains("2160") || upper.contains("4K") || upper.contains("UHD") { return 2160 }
+    if upper.contains("1440") || upper.contains("2K") || upper.contains("QHD") { return 1440 }
+    if upper.contains("1080") || upper.contains("FHD") || upper.contains("FULLHD") { return 1080 }
+    if upper.contains("720") || upper.range(of: #"\bHD\b"#, options: .regularExpression) != nil { return 720 }
+    if upper.contains("576") || upper.contains("480") || upper.contains("DVDRIP") { return 480 }
+    if upper.contains("360") { return 360 }
+    return 0
+}
+
+func qualityLabelForHeight(_ height: Int, badges: [String] = []) -> String {
+    let base: String
+    switch height {
+    case 4320: base = "4320p 8K"
+    case 2160: base = "2160p 4K"
+    case 1440: base = "1440p 2K"
+    case 1080: base = "1080p HD"
+    case 720: base = "720p HD"
+    case 480: base = "480p"
+    case 360: base = "360p"
+    default: base = "Оригинал"
+    }
+    let extra: String
+    if badges.contains("DV") { extra = " DV" }
+    else if badges.contains("HDR") { extra = " HDR" }
+    else if badges.contains("60fps") { extra = " 60fps" }
+    else { extra = "" }
+    return "\(base)\(extra)"
+}
+
+func buildQualityVariants(selected: TrackerSearchResult, allResults: [TrackerSearchResult]) -> [CinemaQualityVariant] {
+    var seenIds = Set<String>()
+    let pool = ([selected] + allResults).filter { seenIds.insert($0.id).inserted }
+    let selectedHeight = detectResolutionHeight(title: selected.title, explicitQuality: selected.quality)
+
+    var byBucket: [Int: TrackerSearchResult] = [selectedHeight: selected]
+    for res in pool.sorted(by: { $0.seeders > $1.seeders }) {
+        let h = detectResolutionHeight(title: res.title, explicitQuality: res.quality)
+        if byBucket[h] == nil {
+            byBucket[h] = res
+        }
+    }
+
+    var picked = Array(byBucket.values)
+    let twelveGB: UInt64 = 12 * 1024 * 1024 * 1024
+    let sixGB: UInt64 = 6 * 1024 * 1024 * 1024
+    let minLight: UInt64 = 400 * 1024 * 1024
+    if selected.sizeBytes > twelveGB,
+       let light = pool.filter({ $0.id != selected.id && $0.sizeBytes >= minLight && $0.sizeBytes <= sixGB }).max(by: { $0.seeders < $1.seeders }),
+       !picked.contains(where: { $0.id == light.id }) {
+        picked.append(light)
+    }
+
+    return picked.map { r in
+        let h = detectResolutionHeight(title: r.title, explicitQuality: r.quality)
+        let b = r.badges
+        return CinemaQualityVariant(
+            id: r.id,
+            qualityLabel: qualityLabelForHeight(h, badges: b),
+            resolutionHeight: h,
+            title: r.title,
+            magnetUri: r.magnetUri,
+            sizeBytes: r.sizeBytes,
+            sizeFormatted: r.formattedSize,
+            seeders: r.seeders,
+            trackerName: r.trackerName,
+            badges: b
+        )
+    }.sorted { lhs, rhs in
+        if lhs.resolutionHeight != rhs.resolutionHeight {
+            return lhs.resolutionHeight > rhs.resolutionHeight
+        }
+        return lhs.seeders > rhs.seeders
+    }
 }
 
 func extractMediaBadges(title: String, explicitQuality: String = "", voice: String = "") -> [String] {
     let upper = "\(title) \(explicitQuality)".uppercased()
     var out: [String] = []
 
-    if upper.contains("2160P") || upper.contains("4K") || upper.contains("UHD") {
+    if upper.contains("4320") || upper.contains("8K") {
+        out.append("8K")
+    } else if upper.contains("2160") || upper.contains("4K") || upper.contains("UHD") {
         out.append("4K")
-    } else if upper.contains("1080P") || upper.contains("1080I") {
+    } else if upper.contains("1440") || upper.contains("2K") {
+        out.append("1440p")
+    } else if upper.contains("1080P") || upper.contains("1080I") || upper.contains("1080") {
         out.append("1080p")
-    } else if upper.contains("720P") {
+    } else if upper.contains("720P") || upper.contains("720") {
         out.append("720p")
-    } else if upper.contains("480P") {
+    } else if upper.contains("480P") || upper.contains("480") || upper.contains("DVDRIP") {
         out.append("480p")
+    } else if upper.contains("360P") {
+        out.append("360p")
     }
 
     if upper.contains("DOLBY VISION") || upper.range(of: #"\bDV\b"#, options: .regularExpression) != nil {
@@ -185,7 +328,12 @@ func extractMediaBadges(title: String, explicitQuality: String = "", voice: Stri
     if upper.contains("HDR") {
         out.append("HDR")
     }
-    if upper.contains("HEVC") || upper.contains("X265") || upper.contains("H.265") || upper.contains("H265") {
+    if upper.contains("60FPS") || upper.contains("60 FPS") {
+        out.append("60fps")
+    }
+    if upper.contains("AV1") {
+        out.append("AV1")
+    } else if upper.contains("HEVC") || upper.contains("X265") || upper.contains("H.265") || upper.contains("H265") {
         out.append("HEVC")
     }
 

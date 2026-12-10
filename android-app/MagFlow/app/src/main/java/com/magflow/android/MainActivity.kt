@@ -76,10 +76,17 @@ class MainActivity : ComponentActivity() {
 
                 when {
                     state.activeCinemaRequest != null -> {
+                        val req = state.activeCinemaRequest!!
+                        val activeTorrentId = req.playlist.getOrNull(req.startIndex)?.torrentId
+                        val liveTorrent = activeTorrentId?.let { tid -> state.torrents.firstOrNull { it.id == tid } }
                         CinemaPlayerScreen(
-                            request = state.activeCinemaRequest!!,
+                            request = req,
+                            liveTorrent = liveTorrent,
+                            isSwitchingQuality = state.preparingInstantWatchTitle != null,
                             onLoadSavedPosition = { id -> viewModel.loadPlaybackPosition(id) },
                             onSavePosition = { id, pos -> viewModel.savePlaybackPosition(id, pos) },
+                            onSwitchQuality = { variant, posMs -> viewModel.switchQualityVariant(variant, posMs) },
+                            onReannounce = { tid -> viewModel.reannounce(tid) },
                             onClose = { viewModel.closeCinema() }
                         )
                     }

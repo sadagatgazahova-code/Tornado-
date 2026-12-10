@@ -101,24 +101,158 @@ data class CinemaPlaylistItem(
     val sizeBytes: Long = 0L
 )
 
+data class CinemaQualityVariant(
+    val id: String,
+    val qualityLabel: String,
+    val resolutionHeight: Int,
+    val title: String,
+    val magnetUri: String,
+    val sizeBytes: Long,
+    val sizeFormatted: String,
+    val seeders: Int,
+    val trackerName: String,
+    val badges: List<String>
+)
+
 data class CinemaPlaybackRequest(
     val playlist: List<CinemaPlaylistItem>,
-    val startIndex: Int = 0
+    val startIndex: Int = 0,
+    val qualityVariants: List<CinemaQualityVariant> = emptyList(),
+    val activeQualityId: String? = null,
+    val initialSeekMs: Long = 0L
 )
+
+object MagnetBooster {
+    private val publicTrackers = listOf(
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "udp://opentor.net:6969/announce",
+        "udp://tracker.cyberia.is:6969/announce",
+        "udp://tracker.moeking.me:6969/announce",
+        "https://tracker.tamersunion.org:443/announce",
+        "http://retracker.local/announce"
+    )
+
+    /** Appends fast public UDP/HTTP trackers so BEP 9 metadata and swarm peers connect in 1-3s instead of waiting on DHT. */
+    fun boost(rawMagnet: String): String {
+        val trimmed = rawMagnet.trim()
+        if (!trimmed.startsWith("magnet:", ignoreCase = true)) return trimmed
+        val lower = trimmed.lowercase()
+        val sb = StringBuilder(trimmed)
+        for (tr in publicTrackers) {
+            val encoded = java.net.URLEncoder.encode(tr, "UTF-8")
+            if (!lower.contains(tr.lowercase()) && !lower.contains(encoded.lowercase())) {
+                sb.append("&tr=").append(encoded)
+            }
+        }
+        return sb.toString()
+    }
+}
+
+fun detectResolutionHeight(title: String, explicitQuality: String = ""): Int {
+    val upper = "$title $explicitQuality".uppercase()
+    return when {
+        upper.contains("4320") || upper.contains("8K") -> 4320
+        upper.contains("2160") || upper.contains("4K") || upper.contains("UHD") -> 2160
+        upper.contains("1440") || upper.contains("2K") || upper.contains("QHD") -> 1440
+        upper.contains("1080") || upper.contains("FHD") || upper.contains("FULLHD") -> 1080
+        upper.contains("720") || Regex("\\bHD\\b").containsMatchIn(upper) -> 720
+        upper.contains("576") || upper.contains("480") || upper.contains("DVDRIP") -> 480
+        upper.contains("360") -> 360
+        else -> 0
+    }
+}
+
+fun qualityLabelForHeight(height: Int, badges: List<String> = emptyList()): String {
+    val base = when (height) {
+        4320 -> "4320p 8K"
+        2160 -> "2160p 4K"
+        1440 -> "1440p 2K"
+        1080 -> "1080p HD"
+        720 -> "720p HD"
+        480 -> "480p"
+        360 -> "360p"
+        else -> "Оригинал"
+    }
+    val extra = when {
+        badges.contains("DV") -> " DV"
+        badges.contains("HDR") -> " HDR"
+        badges.contains("60fps") -> " 60fps"
+        else -> ""
+    }
+    return "$base$extra"
+}
+
+fun buildQualityVariants(
+    selected: TrackerSearchResult,
+    allResults: List<TrackerSearchResult>
+): List<CinemaQualityVariant> {
+    val pool = (listOf(selected) + allResults).distinctBy { it.id }
+    val selectedHeight = detectResolutionHeight(selected.title, selected.quality)
+
+    // Pick the selected item + best-seeded candidate per distinct resolution tier (plus lighter fast option)
+    val byBucket = linkedMapOf<Int, TrackerSearchResult>()
+    byBucket[selectedHeight] = selected
+
+    for (res in pool.sortedByDescending { it.seeders }) {
+        val h = detectResolutionHeight(res.title, res.quality)
+        if (!byBucket.containsKey(h)) {
+            byBucket[h] = res
+        }
+    }
+
+    // Also include a noticeably lighter (<6 GB) high-seed alternative if selected is huge (>12 GB)
+    val extras = mutableListOf<TrackerSearchResult>()
+    if (selected.sizeBytes > 12L * 1024 * 1024 * 1024) {
+        pool.filter { it.id != selected.id && it.sizeBytes in (400L * 1024 * 1024)..(6L * 1024 * 1024 * 1024) }
+            .maxByOrNull { it.seeders }
+            ?.let { light ->
+                if (byBucket.values.none { it.id == light.id }) extras.add(light)
+            }
+    }
+
+    return (byBucket.values + extras)
+        .distinctBy { it.id }
+        .map { r ->
+            val h = detectResolutionHeight(r.title, r.quality)
+            val b = r.badges
+            CinemaQualityVariant(
+                id = r.id,
+                qualityLabel = qualityLabelForHeight(h, b),
+                resolutionHeight = h,
+                title = r.title,
+                magnetUri = r.magnetUri,
+                sizeBytes = r.sizeBytes,
+                sizeFormatted = r.formattedSize,
+                seeders = r.seeders,
+                trackerName = r.trackerName,
+                badges = b
+            )
+        }
+        .sortedWith(compareByDescending<CinemaQualityVariant> { it.resolutionHeight }.thenByDescending { it.seeders })
+}
 
 fun extractMediaBadges(title: String, explicitQuality: String = "", voice: String = ""): List<String> {
     val upper = "$title $explicitQuality".uppercase()
     val out = mutableListOf<String>()
     when {
-        upper.contains("2160P") || upper.contains("4K") || upper.contains("UHD") -> out.add("4K")
-        upper.contains("1080P") || upper.contains("1080I") -> out.add("1080p")
-        upper.contains("720P") -> out.add("720p")
-        upper.contains("480P") -> out.add("480p")
+        upper.contains("4320") || upper.contains("8K") -> out.add("8K")
+        upper.contains("2160") || upper.contains("4K") || upper.contains("UHD") -> out.add("4K")
+        upper.contains("1440") || upper.contains("2K") -> out.add("1440p")
+        upper.contains("1080P") || upper.contains("1080I") || upper.contains("1080") -> out.add("1080p")
+        upper.contains("720P") || upper.contains("720") -> out.add("720p")
+        upper.contains("480P") || upper.contains("480") || upper.contains("DVDRIP") -> out.add("480p")
+        upper.contains("360P") -> out.add("360p")
     }
     if (upper.contains("DOLBY VISION") || Regex("\\bDV\\b").containsMatchIn(upper)) out.add("DV")
     if (upper.contains("HDR10+") || upper.contains("HDR")) out.add("HDR")
-    if (upper.contains("HEVC") || upper.contains("X265") || upper.contains("H.265") || upper.contains("H265")) {
-        out.add("HEVC")
+    if (upper.contains("60FPS") || upper.contains("60 FPS")) out.add("60fps")
+    when {
+        upper.contains("AV1") -> out.add("AV1")
+        upper.contains("HEVC") || upper.contains("X265") || upper.contains("H.265") || upper.contains("H265") -> out.add("HEVC")
     }
     when {
         upper.contains("REMUX") -> out.add("Remux")

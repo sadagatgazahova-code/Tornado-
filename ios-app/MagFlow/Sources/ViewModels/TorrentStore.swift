@@ -244,7 +244,8 @@ final class TorrentStore {
 
     func addMagnet(uri: String, sequential: Bool, autoPullToPhone: Bool) async throws {
         guard let client = apiClient else { throw APIError.invalidURL }
-        let created = try await client.addMagnet(uri: uri, sequential: sequential)
+        let boosted = MagnetBooster.boost(uri)
+        let created = try await client.addMagnet(uri: boosted, sequential: sequential)
         if !torrents.contains(where: { $0.id == created.id }) {
             torrents.insert(created, at: 0)
         }
@@ -547,8 +548,16 @@ final class TorrentStore {
 
     // MARK: - Built-in Cinema Video Player & Resume Persistence
 
-    func openCinemaForTorrent(torrentId: String, torrentName: String, files: [TorrentFileInfo], clickedFileIndex: Int) {
-        let media = files.filter(\.isMedia)
+    func openCinemaForTorrent(
+        torrentId: String,
+        torrentName: String,
+        files: [TorrentFileInfo],
+        clickedFileIndex: Int,
+        qualityVariants: [CinemaQualityVariant] = [],
+        activeQualityId: String? = nil,
+        initialSeekSeconds: Double = 0
+    ) {
+        let media = files.filter { $0.isMedia || isVideoFileName($0.name) }
         let targetList = media.isEmpty ? files.filter { $0.index == clickedFileIndex } : media
         let playlist: [CinemaPlaylistItem] = targetList.compactMap { f in
             guard let url = streamURL(torrentId: torrentId, fileIndex: f.index) else { return nil }
@@ -564,7 +573,13 @@ final class TorrentStore {
         }
         guard !playlist.isEmpty else { return }
         let startIdx = playlist.firstIndex(where: { $0.fileIndex == clickedFileIndex }) ?? 0
-        activeCinemaRequest = CinemaPlaybackRequest(playlist: playlist, startIndex: startIdx)
+        activeCinemaRequest = CinemaPlaybackRequest(
+            playlist: playlist,
+            startIndex: startIdx,
+            qualityVariants: qualityVariants,
+            activeQualityId: activeQualityId,
+            initialSeekSeconds: initialSeekSeconds
+        )
     }
 
     func openCinemaForLocalFile(_ item: SharedFileItem) {
@@ -585,41 +600,78 @@ final class TorrentStore {
         activeCinemaRequest = CinemaPlaybackRequest(playlist: playlist, startIndex: startIdx)
     }
 
-    func instantWatchFromTracker(_ result: TrackerSearchResult) async {
+    func instantWatchFromTracker(_ result: TrackerSearchResult, resumeSeconds: Double = 0) async {
+        let variants = buildQualityVariants(selected: result, allResults: searchResults)
+        await launchMagnetInCinema(
+            magnetUri: result.magnetUri,
+            displayTitle: result.title,
+            qualityVariants: variants,
+            activeQualityId: result.id,
+            resumeSeconds: resumeSeconds
+        )
+    }
+
+    func switchQualityVariant(_ variant: CinemaQualityVariant, resumeSeconds: Double) async {
+        let currentVariants = activeCinemaRequest?.qualityVariants ?? []
+        await launchMagnetInCinema(
+            magnetUri: variant.magnetUri,
+            displayTitle: "\(variant.qualityLabel) • \(variant.title)",
+            qualityVariants: currentVariants,
+            activeQualityId: variant.id,
+            resumeSeconds: resumeSeconds
+        )
+    }
+
+    private func launchMagnetInCinema(
+        magnetUri: String,
+        displayTitle: String,
+        qualityVariants: [CinemaQualityVariant],
+        activeQualityId: String?,
+        resumeSeconds: Double
+    ) async {
         guard let client = apiClient else {
             showToast("Сначала настройте подключение к серверу")
             return
         }
-        preparingInstantWatchTitle = result.title
+        preparingInstantWatchTitle = displayTitle
         defer { preparingInstantWatchTitle = nil }
 
         do {
-            let created = try await client.addMagnet(uri: result.magnetUri, sequential: true)
+            let boosted = MagnetBooster.boost(magnetUri)
+            let created = try await client.addMagnet(uri: boosted, sequential: true)
             if !torrents.contains(where: { $0.id == created.id }) {
                 torrents.insert(created, at: 0)
             }
 
             var resolved: TorrentDetail?
-            for _ in 0..<50 {
+            for attempt in 0..<100 {
                 if let d = try? await client.getDetail(id: created.id), !d.files.isEmpty {
                     resolved = d
                     break
                 }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                if attempt == 14 || attempt == 40 {
+                    try? await client.reannounce(id: created.id)
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
             }
 
             guard let resolved else {
-                showToast("Торрент добавлен — откройте его в «Загрузках», как только появятся пиры")
+                showToast("Метаданные ещё загружаются — попробуйте вариант 1080p/720p с большим числом сидов")
                 return
             }
 
-            let mediaFiles = resolved.files.filter(\.isMedia).sorted { $0.length > $1.length }
+            let mediaFiles = resolved.files
+                .filter { $0.isMedia || isVideoFileName($0.name) }
+                .sorted { $0.length > $1.length }
             if let target = mediaFiles.first ?? resolved.files.max(by: { $0.length < $1.length }) {
                 openCinemaForTorrent(
                     torrentId: resolved.id,
                     torrentName: resolved.name,
                     files: resolved.files,
-                    clickedFileIndex: target.index
+                    clickedFileIndex: target.index,
+                    qualityVariants: qualityVariants,
+                    activeQualityId: activeQualityId,
+                    initialSeekSeconds: resumeSeconds
                 )
             } else {
                 showToast("В раздаче не найдено видеофайлов")
@@ -639,7 +691,10 @@ final class TorrentStore {
 
     func isVideoFileName(_ name: String) -> Bool {
         let ext = (name as NSString).pathExtension.lowercased()
-        return ["mp4", "mov", "m4v", "mkv", "avi", "webm", "ts", "m2ts"].contains(ext)
+        return [
+            "mp4", "mov", "m4v", "mkv", "avi", "webm", "ts", "m2ts", "mts",
+            "flv", "wmv", "mpg", "mpeg", "vob", "ogv", "3gp", "3g2", "f4v", "asf", "rmvb"
+        ].contains(ext)
     }
 
     private func wireDownloadCallbacks() {

@@ -11,8 +11,10 @@ import com.magflow.android.data.DirectDownloadManager
 import com.magflow.android.data.TrackerSearchEngine
 import com.magflow.android.model.CinemaPlaybackRequest
 import com.magflow.android.model.CinemaPlaylistItem
+import com.magflow.android.model.CinemaQualityVariant
 import com.magflow.android.model.Formatters
 import com.magflow.android.model.LocalTransfer
+import com.magflow.android.model.MagnetBooster
 import com.magflow.android.model.ServerHealth
 import com.magflow.android.model.ServerProfile
 import com.magflow.android.model.ServerSettings
@@ -26,6 +28,7 @@ import com.magflow.android.model.TrackerSearchResult
 import com.magflow.android.model.TrackerSource
 import com.magflow.android.model.TrackerSourceStatus
 import com.magflow.android.model.TransferState
+import com.magflow.android.model.buildQualityVariants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -335,7 +338,8 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
             try {
-                val created = client.addMagnet(uri.trim(), sequential)
+                val boostedMagnet = MagnetBooster.boost(uri)
+                val created = client.addMagnet(boostedMagnet, sequential)
                 if (autoPull) autoDownloadQueued.add(created.id)
                 _uiState.update { st ->
                     val list = if (st.torrents.any { it.id == created.id }) st.torrents else listOf(created) + st.torrents
@@ -669,9 +673,18 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
 
     // MARK: - Built-in Cinema Video Player & Resume Persistence
 
-    fun openCinemaForTorrent(torrentId: String, torrentName: String, files: List<TorrentFileInfo>, clickedFileIndex: Int) {
+    fun openCinemaForTorrent(
+        torrentId: String,
+        torrentName: String,
+        files: List<TorrentFileInfo>,
+        clickedFileIndex: Int,
+        qualityVariants: List<CinemaQualityVariant> = emptyList(),
+        activeQualityId: String? = null,
+        initialSeekMs: Long = 0L
+    ) {
         val client = currentApiClient() ?: return
-        val mediaFiles = files.filter { it.isMedia }.ifEmpty { files.filter { it.index == clickedFileIndex } }
+        val mediaFiles = files.filter { it.isMedia || isVideoFileName(it.name) }
+            .ifEmpty { files.filter { it.index == clickedFileIndex } }
         val playlist = mediaFiles.map { f ->
             CinemaPlaylistItem(
                 id = "$torrentId:${f.index}",
@@ -685,7 +698,17 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
         }
         if (playlist.isEmpty()) return
         val startIdx = playlist.indexOfFirst { it.fileIndex == clickedFileIndex }.coerceAtLeast(0)
-        _uiState.update { it.copy(activeCinemaRequest = CinemaPlaybackRequest(playlist, startIdx)) }
+        _uiState.update {
+            it.copy(
+                activeCinemaRequest = CinemaPlaybackRequest(
+                    playlist = playlist,
+                    startIndex = startIdx,
+                    qualityVariants = qualityVariants,
+                    activeQualityId = activeQualityId,
+                    initialSeekMs = initialSeekMs
+                )
+            )
+        }
     }
 
     fun openCinemaForLocalFile(item: SharedFileItem, allLocalFiles: List<SharedFileItem>) {
@@ -704,47 +727,88 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(activeCinemaRequest = CinemaPlaybackRequest(playlist, startIdx)) }
     }
 
-    fun instantWatchFromTracker(result: TrackerSearchResult) {
+    fun instantWatchFromTracker(
+        result: TrackerSearchResult,
+        resumePositionMs: Long = 0L
+    ) {
+        val variants = buildQualityVariants(result, _uiState.value.searchResults)
+        launchMagnetInCinema(
+            magnetUri = result.magnetUri,
+            displayTitle = result.title,
+            qualityVariants = variants,
+            activeQualityId = result.id,
+            resumePositionMs = resumePositionMs
+        )
+    }
+
+    fun switchQualityVariant(variant: CinemaQualityVariant, currentPositionMs: Long) {
+        val currentVariants = _uiState.value.activeCinemaRequest?.qualityVariants.orEmpty()
+        launchMagnetInCinema(
+            magnetUri = variant.magnetUri,
+            displayTitle = "${variant.qualityLabel} • ${variant.title}",
+            qualityVariants = currentVariants,
+            activeQualityId = variant.id,
+            resumePositionMs = currentPositionMs
+        )
+    }
+
+    private fun launchMagnetInCinema(
+        magnetUri: String,
+        displayTitle: String,
+        qualityVariants: List<CinemaQualityVariant>,
+        activeQualityId: String?,
+        resumePositionMs: Long
+    ) {
         viewModelScope.launch {
             val client = currentApiClient()
             if (client == null) {
                 showMessage("Сначала настройте подключение к серверу")
                 return@launch
             }
-            _uiState.update { it.copy(preparingInstantWatchTitle = result.title) }
+            _uiState.update { it.copy(preparingInstantWatchTitle = displayTitle) }
             try {
-                val created = client.addMagnet(result.magnetUri, sequential = true)
+                // Boost magnet with 10 fast public UDP/HTTP trackers so peers & metadata resolve in 1-3s
+                val boostedMagnet = MagnetBooster.boost(magnetUri)
+                val created = client.addMagnet(boostedMagnet, sequential = true)
                 _uiState.update { st ->
                     val list = if (st.torrents.any { it.id == created.id }) st.torrents else listOf(created) + st.torrents
                     st.copy(torrents = list)
                 }
 
-                // Wait up to 25 seconds for BEP 9 ut_metadata so we know video files immediately
+                // Fast 250ms polling (up to 25s) + automatic reannounce boost at 3.5s & 10s if metadata stalls
                 var resolved: TorrentDetail? = null
-                for (attempt in 0 until 50) {
+                for (attempt in 0 until 100) {
                     val d = runCatching { client.getDetail(created.id) }.getOrNull()
                     if (d != null && d.files.isNotEmpty()) {
                         resolved = d
                         break
                     }
-                    delay(500)
+                    if (attempt == 14 || attempt == 40) {
+                        runCatching { client.reannounce(created.id) }
+                    }
+                    delay(250)
                 }
 
                 _uiState.update { it.copy(preparingInstantWatchTitle = null) }
 
                 if (resolved == null) {
-                    showMessage("Торрент добавлен — откройте его во вкладке «Загрузки», как только найдутся пиры")
+                    showMessage("Метаданные ещё загружаются — попробуйте вариант 1080p/720p с большим числом сидов")
                     return@launch
                 }
 
-                val mediaFiles = resolved.files.filter { it.isMedia }.sortedByDescending { it.length }
+                val mediaFiles = resolved.files
+                    .filter { it.isMedia || isVideoFileName(it.name) }
+                    .sortedByDescending { it.length }
                 val target = mediaFiles.firstOrNull() ?: resolved.files.maxByOrNull { it.length }
                 if (target != null) {
                     openCinemaForTorrent(
                         torrentId = resolved.id,
                         torrentName = resolved.name,
                         files = resolved.files,
-                        clickedFileIndex = target.index
+                        clickedFileIndex = target.index,
+                        qualityVariants = qualityVariants,
+                        activeQualityId = activeQualityId,
+                        initialSeekMs = resumePositionMs
                     )
                 } else {
                     showMessage("В раздаче не найдено видеофайлов")
@@ -768,7 +832,10 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
 
     fun isVideoFileName(name: String): Boolean {
         val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in setOf("mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "3gp")
+        return ext in setOf(
+            "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "mts",
+            "flv", "wmv", "mpg", "mpeg", "vob", "ogv", "3gp", "3g2", "f4v", "asf", "rmvb"
+        )
     }
 
     override fun onCleared() {

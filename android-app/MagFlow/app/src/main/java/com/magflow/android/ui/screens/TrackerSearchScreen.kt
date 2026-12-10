@@ -122,13 +122,25 @@ fun TrackerSearchScreen(
     val filteredResults = remember(state.searchResults, qualityFilter, sortBy) {
         val base = when (qualityFilter) {
             "4K" -> state.searchResults.filter { r ->
-                r.badges.any { it == "4K" } || r.title.contains("2160", true)
+                r.badges.any { it == "4K" || it == "8K" } || r.title.contains("2160", true)
+            }
+            "1440p" -> state.searchResults.filter { r ->
+                r.badges.any { it == "1440p" } || r.title.contains("1440", true) || r.title.contains("2K", true)
             }
             "1080p" -> state.searchResults.filter { r ->
                 r.badges.any { it == "1080p" } || r.title.contains("1080", true)
             }
+            "720p" -> state.searchResults.filter { r ->
+                r.badges.any { it == "720p" } || r.title.contains("720", true)
+            }
+            "480p" -> state.searchResults.filter { r ->
+                r.badges.any { it == "480p" || it == "360p" } || r.title.contains("480", true) || r.title.contains("DVDRip", true)
+            }
             "HDR" -> state.searchResults.filter { r ->
                 r.badges.any { it == "HDR" || it == "DV" }
+            }
+            "HEVC" -> state.searchResults.filter { r ->
+                r.badges.any { it == "HEVC" || it == "AV1" } || r.title.contains("HEVC", true) || r.title.contains("x265", true)
             }
             else -> state.searchResults
         }
@@ -315,7 +327,7 @@ fun TrackerSearchScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        listOf("Все", "4K", "1080p", "HDR").forEach { tag ->
+                        listOf("Все", "4K", "1440p", "1080p", "720p", "480p", "HDR", "HEVC").forEach { tag ->
                             val selected = qualityFilter == tag
                             Surface(
                                 onClick = { qualityFilter = tag },
