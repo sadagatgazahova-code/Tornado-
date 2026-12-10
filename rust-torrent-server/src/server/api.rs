@@ -557,25 +557,6 @@ pub fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> 
     }
 }
 
-#[cfg(unix)]
-fn get_free_disk_bytes(path: &std::path::Path) -> u64 {
-    // Portable fallback without unsafe libc dependency: read via `df -B1` if available, else 0.
-    std::process::Command::new("df")
-        .arg("-B1")
-        .arg(path)
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|txt| {
-            txt.lines()
-                .nth(1)
-                .and_then(|line| line.split_whitespace().nth(3))
-                .and_then(|s| s.parse::<u64>().ok())
-        })
-        .unwrap_or(0)
-}
-
-#[cfg(not(unix))]
 fn get_free_disk_bytes(_path: &std::path::Path) -> u64 {
     0
 }

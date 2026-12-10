@@ -1,0 +1,432 @@
+package com.magflow.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.magflow.android.model.Formatters
+import com.magflow.android.model.TorrentSummary
+import com.magflow.android.viewmodel.MagFlowUiState
+import com.magflow.android.viewmodel.TorrentViewModel
+import kotlinx.coroutines.launch
+
+private enum class TorrentFilter(val label: String) {
+    ALL("Все"),
+    ACTIVE("Активные"),
+    READY("Готовые")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DownloadsScreen(
+    state: MagFlowUiState,
+    viewModel: TorrentViewModel,
+    onOpenDetail: (TorrentSummary) -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(TorrentFilter.ALL) }
+    val scope = rememberCoroutineScope()
+
+    val filtered = remember(state.torrents, search, filter) {
+        state.torrents.filter { t ->
+            val matchSearch = search.isBlank() || t.name.contains(search, ignoreCase = true)
+            val matchFilter = when (filter) {
+                TorrentFilter.ALL -> true
+                TorrentFilter.ACTIVE -> t.status in listOf("downloading", "fetching_metadata", "checking")
+                TorrentFilter.READY -> t.isReadyForPhone
+            }
+            matchSearch && matchFilter
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Загрузки", fontWeight = FontWeight.SemiBold) },
+                actions = {
+                    IconButton(onClick = { scope.launch { viewModel.refreshAll() } }) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(onClick = { viewModel.openAddSheet() }) {
+                Icon(Icons.Rounded.Add, contentDescription = "Добавить Magnet")
+            }
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Live Server Connection & Aggregate Speed Card
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(if (state.isConnected) Color(0xFF16A34A) else Color(0xFFEA580C))
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (state.isConnected) (state.activeProfile?.name ?: "Подключено") else "Нет связи",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(Icons.Rounded.ArrowDownward, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = Formatters.speed(state.totalDownloadBps),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Icon(Icons.Rounded.ArrowUpward, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            text = Formatters.speed(state.totalUploadBps),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Clipboard Magnet Auto-Detect Banner
+            if (state.detectedClipboardMagnet != null) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Link, null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Найдена Magnet-ссылка", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    state.detectedClipboardMagnet,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Button(onClick = { viewModel.openAddSheet(state.detectedClipboardMagnet) }) {
+                                Text("Вставить")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Active direct-to-Android transfers
+            if (state.activePhoneTransfers.isNotEmpty()) {
+                item {
+                    Text(
+                        "Передача в Загрузки/MagFlow",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.secondary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                items(state.activePhoneTransfers, key = { "tr_${it.id}" }) { tr ->
+                    Card(shape = RoundedCornerShape(16.dp)) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    tr.fileName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(onClick = { viewModel.cancelTransfer(tr.id) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Отменить", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            LinearProgressIndicator(
+                                progress = { tr.progress },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = Color(0xFF16A34A)
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    "${Formatters.bytes(tr.receivedBytes)} / ${Formatters.bytes(tr.totalBytes)}",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text(
+                                    Formatters.speed(tr.speedBps),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF16A34A)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Search + Filter Chips
+            item {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("Поиск торрентов") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TorrentFilter.entries.forEach { opt ->
+                        FilterChip(
+                            selected = filter == opt,
+                            onClick = { filter = opt },
+                            label = { Text(opt.label) }
+                        )
+                    }
+                }
+            }
+
+            // Empty State or Torrent Cards
+            if (filtered.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(48.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                if (state.torrents.isEmpty()) "Нет активных загрузок" else "Ничего не найдено",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Нажмите «+», чтобы вставить Magnet-ссылку — сервер быстро скачает файлы и передаст их в Загрузки на телефон.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 24.dp)
+                            )
+                        }
+                    }
+                }
+            } else {
+                items(filtered, key = { it.id }) { torrent ->
+                    TorrentCard(
+                        torrent = torrent,
+                        onClick = { onOpenDetail(torrent) },
+                        onTogglePause = { viewModel.togglePause(torrent) },
+                        onPullToPhone = { viewModel.pullTorrentToPhone(torrent.id) },
+                        onDelete = { viewModel.deleteTorrent(torrent.id, deleteFilesOnServer = true) }
+                    )
+                }
+            }
+
+            item { Spacer(Modifier.height(72.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun TorrentCard(
+    torrent: TorrentSummary,
+    onClick: () -> Unit,
+    onTogglePause: () -> Unit,
+    onPullToPhone: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val accent = when (torrent.status) {
+        "seeding" -> Color(0xFF16A34A)
+        "downloading" -> MaterialTheme.colorScheme.primary
+        "paused" -> Color(0xFFEA580C)
+        "error" -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.tertiary
+    }
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.Top) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = torrent.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = torrent.statusTitleRu,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent
+                    )
+                }
+                if (torrent.isReadyForPhone) {
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = onPullToPhone,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Color(0xFF16A34A).copy(alpha = 0.15f),
+                            contentColor = Color(0xFF15803D)
+                        )
+                    ) {
+                        Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("На телефон", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { torrent.progress.toFloat().coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(4.dp)),
+                color = accent
+            )
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(
+                        text = "${(torrent.progress * 100).toInt()}% • ${Formatters.bytes(torrent.downloadedBytes)} / ${Formatters.bytes(torrent.totalBytes)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = if (torrent.downloadBps > 0) {
+                            "${Formatters.speed(torrent.downloadBps)} • Осталось ${Formatters.eta(torrent.etaSecs)} • Пиры ${torrent.activePeers}"
+                        } else {
+                            "Пиры: ${torrent.activePeers} (известно ${torrent.knownPeers})"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row {
+                    IconButton(onClick = onTogglePause, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            if (torrent.status == "paused") Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                            contentDescription = "Пауза / Продолжить",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Rounded.Delete,
+                            contentDescription = "Удалить",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

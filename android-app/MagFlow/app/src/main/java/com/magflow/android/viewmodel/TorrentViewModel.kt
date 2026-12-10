@@ -1,0 +1,495 @@
+package com.magflow.android.viewmodel
+
+import android.app.Application
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.magflow.android.data.ApiClient
+import com.magflow.android.data.DirectDownloadManager
+import com.magflow.android.model.LocalTransfer
+import com.magflow.android.model.ServerHealth
+import com.magflow.android.model.ServerProfile
+import com.magflow.android.model.ServerSettings
+import com.magflow.android.model.SharedFileItem
+import com.magflow.android.model.TorrentDetail
+import com.magflow.android.model.TorrentFileInfo
+import com.magflow.android.model.TorrentSummary
+import com.magflow.android.model.TransferState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+
+data class MagFlowUiState(
+    val profiles: List<ServerProfile> = emptyList(),
+    val activeProfileId: String = "",
+    val isConnected: Boolean = false,
+    val connectionError: String? = null,
+    val health: ServerHealth? = null,
+    val serverSettings: ServerSettings? = null,
+    val torrents: List<TorrentSummary> = emptyList(),
+    val transfers: Map<String, LocalTransfer> = emptyMap(),
+    val sharedFiles: List<SharedFileItem> = emptyList(),
+    val autoDownloadToPhone: Boolean = true,
+    val turboParallelTransfer: Boolean = true,
+    val detectedClipboardMagnet: String? = null,
+    val pendingMagnetForSheet: String = "",
+    val showAddMagnetSheet: Boolean = false,
+    val snackbarMessage: String? = null
+) {
+    val activeProfile: ServerProfile?
+        get() = profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
+
+    val totalDownloadBps: Long
+        get() = torrents.sumOf { it.downloadBps }
+
+    val totalUploadBps: Long
+        get() = torrents.sumOf { it.uploadBps }
+
+    val activePhoneTransfers: List<LocalTransfer>
+        get() = transfers.values.filter { it.state == TransferState.DOWNLOADING }
+}
+
+class TorrentViewModel(application: Application) : AndroidViewModel(application) {
+    private val prefs = application.getSharedPreferences("magflow_prefs", Context.MODE_PRIVATE)
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    val downloadManager = DirectDownloadManager(application)
+
+    private val _uiState = MutableStateFlow(MagFlowUiState())
+    val uiState: StateFlow<MagFlowUiState> = _uiState.asStateFlow()
+
+    private var activeWebSocket: WebSocket? = null
+    private var wsReconnectJob: Job? = null
+    private val autoDownloadQueued = mutableSetOf<String>()
+    private val autoDownloadedDone = mutableSetOf<String>()
+
+    init {
+        loadPreferences()
+        refreshSharedFiles()
+        connectAndStartWebSocket()
+    }
+
+    private fun currentApiClient(): ApiClient? {
+        val profile = _uiState.value.activeProfile ?: return null
+        return ApiClient(profile.baseUrl, profile.token)
+    }
+
+    private fun loadPreferences() {
+        val profilesJson = prefs.getString("profiles", null)
+        val loadedProfiles = if (profilesJson != null) {
+            runCatching { json.decodeFromString<List<ServerProfile>>(profilesJson) }.getOrNull()
+        } else null
+
+        val profiles = if (!loadedProfiles.isNullOrEmpty()) {
+            loadedProfiles
+        } else {
+            listOf(
+                ServerProfile(
+                    name = "Мой Rust-сервер",
+                    baseUrl = "http://e1.aurorix.net:20323",
+                    token = "my-secret-token"
+                )
+            )
+        }
+        val activeId = prefs.getString("active_profile_id", null)
+            ?.takeIf { id -> profiles.any { it.id == id } }
+            ?: profiles.first().id
+
+        _uiState.update {
+            it.copy(
+                profiles = profiles,
+                activeProfileId = activeId,
+                autoDownloadToPhone = prefs.getBoolean("pref_auto_dl", true),
+                turboParallelTransfer = prefs.getBoolean("pref_turbo", true)
+            )
+        }
+        persistProfiles()
+    }
+
+    private fun persistProfiles() {
+        val st = _uiState.value
+        prefs.edit()
+            .putString("profiles", json.encodeToString(st.profiles))
+            .putString("active_profile_id", st.activeProfileId)
+            .putBoolean("pref_auto_dl", st.autoDownloadToPhone)
+            .putBoolean("pref_turbo", st.turboParallelTransfer)
+            .apply()
+    }
+
+    fun setAutoDownload(enabled: Boolean) {
+        _uiState.update { it.copy(autoDownloadToPhone = enabled) }
+        persistProfiles()
+    }
+
+    fun setTurboParallel(enabled: Boolean) {
+        _uiState.update { it.copy(turboParallelTransfer = enabled) }
+        persistProfiles()
+    }
+
+    fun upsertProfile(profile: ServerProfile) {
+        _uiState.update { st ->
+            val list = st.profiles.toMutableList()
+            val idx = list.indexOfFirst { it.id == profile.id }
+            if (idx >= 0) list[idx] = profile else list.add(profile)
+            st.copy(profiles = list, activeProfileId = profile.id)
+        }
+        persistProfiles()
+        connectAndStartWebSocket()
+    }
+
+    fun selectProfile(id: String) {
+        _uiState.update { it.copy(activeProfileId = id) }
+        persistProfiles()
+        connectAndStartWebSocket()
+    }
+
+    fun deleteProfile(id: String) {
+        _uiState.update { st ->
+            if (st.profiles.size <= 1) return@update st
+            val remaining = st.profiles.filterNot { it.id == id }
+            val nextActive = if (st.activeProfileId == id) remaining.first().id else st.activeProfileId
+            st.copy(profiles = remaining, activeProfileId = nextActive)
+        }
+        persistProfiles()
+        connectAndStartWebSocket()
+    }
+
+    fun connectAndStartWebSocket() {
+        wsReconnectJob?.cancel()
+        activeWebSocket?.close(1000, "Reconnect")
+        activeWebSocket = null
+
+        viewModelScope.launch { refreshAll() }
+
+        wsReconnectJob = viewModelScope.launch {
+            var backoffMs = 1000L
+            while (true) {
+                val client = currentApiClient()
+                if (client == null) {
+                    delay(3000)
+                    continue
+                }
+                val closedSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
+                activeWebSocket = client.openWebSocket(object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        backoffMs = 1000L
+                        _uiState.update { it.copy(isConnected = true, connectionError = null) }
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        handleWsMessage(text)
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        _uiState.update { it.copy(isConnected = false, connectionError = t.localizedMessage) }
+                        closedSignal.complete(Unit)
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        _uiState.update { it.copy(isConnected = false) }
+                        closedSignal.complete(Unit)
+                    }
+                })
+                closedSignal.await()
+                delay(backoffMs)
+                backoffMs = (backoffMs * 2).coerceAtMost(12_000L)
+            }
+        }
+    }
+
+    private fun handleWsMessage(text: String) {
+        runCatching {
+            val obj = json.parseToJsonElement(text).jsonObject
+            when (obj["type"]?.jsonPrimitive?.content) {
+                "snapshot" -> {
+                    val list = obj["torrents"]?.let { json.decodeFromJsonElement<List<TorrentSummary>>(it) } ?: emptyList()
+                    _uiState.update { it.copy(torrents = list, isConnected = true) }
+                }
+                "progress" -> {
+                    val t = obj["torrent"]?.let { json.decodeFromJsonElement<TorrentSummary>(it) } ?: return
+                    _uiState.update { st ->
+                        val next = st.torrents.toMutableList()
+                        val idx = next.indexOfFirst { it.id == t.id }
+                        if (idx >= 0) next[idx] = t else next.add(0, t)
+                        st.copy(torrents = next, isConnected = true)
+                    }
+                }
+                "metadata_ready" -> {
+                    val name = obj["name"]?.jsonPrimitive?.content ?: ""
+                    showMessage("Метаданные получены: $name")
+                }
+                "completed" -> {
+                    val id = obj["id"]?.jsonPrimitive?.content ?: return
+                    val name = obj["name"]?.jsonPrimitive?.content ?: ""
+                    showMessage("Сервер завершил: $name")
+                    if ((_uiState.value.autoDownloadToPhone || autoDownloadQueued.contains(id)) &&
+                        autoDownloadedDone.add(id)
+                    ) {
+                        pullTorrentToPhone(id)
+                    }
+                }
+                "removed" -> {
+                    val id = obj["id"]?.jsonPrimitive?.content ?: return
+                    _uiState.update { st -> st.copy(torrents = st.torrents.filterNot { it.id == id }) }
+                }
+                "error" -> {
+                    val msg = obj["message"]?.jsonPrimitive?.content ?: "Ошибка"
+                    showMessage(msg)
+                }
+            }
+        }
+    }
+
+    suspend fun refreshAll() {
+        val client = currentApiClient() ?: return
+        try {
+            val health = client.health()
+            val list = client.listTorrents()
+            val settings = client.getSettings()
+            _uiState.update {
+                it.copy(
+                    health = health,
+                    torrents = list,
+                    serverSettings = settings,
+                    isConnected = true,
+                    connectionError = null
+                )
+            }
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(
+                    isConnected = false,
+                    connectionError = e.localizedMessage ?: "Нет связи с сервером"
+                )
+            }
+        }
+    }
+
+    suspend fun fetchDetail(id: String): TorrentDetail? {
+        val client = currentApiClient() ?: return null
+        return runCatching { client.getDetail(id) }.getOrNull()
+    }
+
+    fun addMagnet(uri: String, sequential: Boolean, autoPull: Boolean, onDone: (String?) -> Unit) {
+        viewModelScope.launch {
+            val client = currentApiClient()
+            if (client == null) {
+                onDone("Не настроен сервер")
+                return@launch
+            }
+            try {
+                val created = client.addMagnet(uri.trim(), sequential)
+                if (autoPull) autoDownloadQueued.add(created.id)
+                _uiState.update { st ->
+                    val list = if (st.torrents.any { it.id == created.id }) st.torrents else listOf(created) + st.torrents
+                    st.copy(torrents = list, detectedClipboardMagnet = null, showAddMagnetSheet = false)
+                }
+                showMessage("Отправлено на сервер: ${created.name}")
+                onDone(null)
+            } catch (e: Exception) {
+                onDone(e.localizedMessage ?: "Ошибка отправки")
+            }
+        }
+    }
+
+    fun addTorrentFile(uri: Uri, sequential: Boolean, autoPull: Boolean, onDone: (String?) -> Unit) {
+        viewModelScope.launch {
+            val client = currentApiClient() ?: return@launch
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("Не удалось прочитать файл")
+                }
+                val created = client.uploadTorrentFile(bytes, "upload.torrent", sequential)
+                if (autoPull) autoDownloadQueued.add(created.id)
+                _uiState.update { st ->
+                    val list = if (st.torrents.any { it.id == created.id }) st.torrents else listOf(created) + st.torrents
+                    st.copy(torrents = list, showAddMagnetSheet = false)
+                }
+                showMessage("Торрент загружен: ${created.name}")
+                onDone(null)
+            } catch (e: Exception) {
+                onDone(e.localizedMessage ?: "Ошибка загрузки .torrent")
+            }
+        }
+    }
+
+    fun togglePause(torrent: TorrentSummary) {
+        viewModelScope.launch {
+            val client = currentApiClient() ?: return@launch
+            runCatching {
+                if (torrent.status == "paused") client.resume(torrent.id) else client.pause(torrent.id)
+                refreshAll()
+            }.onFailure { showMessage(it.localizedMessage ?: "Ошибка") }
+        }
+    }
+
+    fun recheck(id: String) {
+        viewModelScope.launch {
+            val client = currentApiClient() ?: return@launch
+            runCatching {
+                client.recheck(id)
+                showMessage("Запущена проверка SHA-1")
+            }
+        }
+    }
+
+    fun updateTorrentSettings(
+        id: String,
+        sequential: Boolean? = null,
+        selectedFiles: List<Int>? = null,
+        onUpdated: (TorrentDetail) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val client = currentApiClient() ?: return@launch
+            runCatching { client.updateTorrentSettings(id, sequential, selectedFiles) }
+                .onSuccess(onUpdated)
+                .onFailure { showMessage(it.localizedMessage ?: "Ошибка обновления") }
+        }
+    }
+
+    fun deleteTorrent(id: String, deleteFilesOnServer: Boolean) {
+        viewModelScope.launch {
+            val client = currentApiClient() ?: return@launch
+            runCatching {
+                client.deleteTorrent(id, deleteFilesOnServer)
+                _uiState.update { st -> st.copy(torrents = st.torrents.filterNot { it.id == id }) }
+                showMessage("Торрент удалён")
+            }.onFailure { showMessage(it.localizedMessage ?: "Ошибка удаления") }
+        }
+    }
+
+    fun saveServerSettings(settings: ServerSettings) {
+        viewModelScope.launch {
+            val client = currentApiClient() ?: return@launch
+            runCatching { client.updateSettings(settings) }
+                .onSuccess { updated ->
+                    _uiState.update { it.copy(serverSettings = updated) }
+                    showMessage("Настройки сервера сохранены")
+                }
+                .onFailure { showMessage(it.localizedMessage ?: "Ошибка сохранения") }
+        }
+    }
+
+    fun downloadFileToPhone(torrentId: String, file: TorrentFileInfo) {
+        val client = currentApiClient() ?: return
+        val url = client.fileDownloadUrl(torrentId, file.index)
+        val transferId = "$torrentId:${file.index}"
+        downloadManager.startDownload(
+            transferId = transferId,
+            torrentId = torrentId,
+            fileIndex = file.index,
+            fileName = file.name,
+            expectedSize = file.length,
+            url = url,
+            turboParallel = _uiState.value.turboParallelTransfer,
+            onUpdate = { tr ->
+                _uiState.update { st -> st.copy(transfers = st.transfers + (tr.id to tr)) }
+            },
+            onCompleted = {
+                refreshSharedFiles()
+                showMessage("Сохранено в Загрузки/MagFlow: ${file.name}")
+            }
+        )
+        showMessage("Передача на телефон: ${file.name}")
+    }
+
+    fun downloadArchiveToPhone(torrentId: String, torrentName: String) {
+        val client = currentApiClient() ?: return
+        val url = client.archiveDownloadUrl(torrentId)
+        val transferId = "$torrentId:zip"
+        downloadManager.startDownload(
+            transferId = transferId,
+            torrentId = torrentId,
+            fileIndex = null,
+            fileName = "$torrentName.zip",
+            expectedSize = 0L,
+            url = url,
+            turboParallel = false,
+            onUpdate = { tr ->
+                _uiState.update { st -> st.copy(transfers = st.transfers + (tr.id to tr)) }
+            },
+            onCompleted = {
+                refreshSharedFiles()
+                showMessage("Архив сохранён в Загрузки/MagFlow")
+            }
+        )
+        showMessage("Скачивание архива...")
+    }
+
+    fun pullTorrentToPhone(torrentId: String) {
+        viewModelScope.launch {
+            val detail = fetchDetail(torrentId) ?: return@launch
+            val ready = detail.files.filter { it.selected && it.readyForPhone }
+            when {
+                ready.size == 1 -> downloadFileToPhone(torrentId, ready.first())
+                ready.size in 2..5 -> ready.forEach { downloadFileToPhone(torrentId, it) }
+                ready.isNotEmpty() -> downloadArchiveToPhone(torrentId, detail.name)
+            }
+        }
+    }
+
+    fun cancelTransfer(id: String) {
+        downloadManager.cancel(id)
+    }
+
+    fun refreshSharedFiles() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = downloadManager.listSharedFiles()
+            _uiState.update { it.copy(sharedFiles = list) }
+        }
+    }
+
+    fun deleteSharedFile(item: SharedFileItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            downloadManager.deleteSharedFile(item)
+            val list = downloadManager.listSharedFiles()
+            _uiState.update { it.copy(sharedFiles = list) }
+        }
+    }
+
+    fun checkClipboardForMagnet() {
+        val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(getApplication())?.toString()?.trim()
+        if (text != null && text.lowercase().startsWith("magnet:?xt=urn:btih:")) {
+            _uiState.update { it.copy(detectedClipboardMagnet = text) }
+        }
+    }
+
+    fun openAddSheet(prefillMagnet: String = "") {
+        _uiState.update { it.copy(pendingMagnetForSheet = prefillMagnet, showAddMagnetSheet = true) }
+    }
+
+    fun closeAddSheet() {
+        _uiState.update { it.copy(showAddMagnetSheet = false) }
+    }
+
+    fun showMessage(msg: String) {
+        _uiState.update { it.copy(snackbarMessage = msg) }
+    }
+
+    fun clearMessage() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        wsReconnectJob?.cancel()
+        activeWebSocket?.close(1000, "Cleared")
+    }
+}
