@@ -37,8 +37,8 @@ enum Commands {
         #[arg(long, env = "MAGFLOW_BT_PORT", default_value_t = 6881)]
         bt_port: u16,
 
-        /// RAM ring buffer cache limit per torrent in MiB (8..1024)
-        #[arg(long, env = "MAGFLOW_RAM_CACHE_MB", default_value_t = 64)]
+        /// RAM ring buffer cache limit per torrent in MiB (16..2048)
+        #[arg(long, env = "MAGFLOW_RAM_CACHE_MB", default_value_t = 128)]
         ram_cache_mb: usize,
 
         /// Optional Bearer API token for securing client connections
@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("MagFlow Zero-Disk BitTorrent Relay listening on http://{bind}");
             info!(
                 "Mode: ZERO-DISK LIVE STREAM RELAY (RAM ring buffer: {} MiB/torrent, 0 bytes written to server disk)",
-                ram_cache_mb.clamp(8, 1024)
+                ram_cache_mb.clamp(16, 2048)
             );
             info!("BitTorrent / DHT UDP port: {bt_port} (DHT={})", !no_dht);
             if token.is_some() {

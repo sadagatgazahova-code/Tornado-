@@ -71,6 +71,11 @@ pub struct AddTrackersPayload {
     pub peers: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct PrewarmPayload {
+    pub file_index: Option<usize>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct DeleteQuery {
     pub delete_files: Option<bool>,
@@ -102,6 +107,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/torrents/:id/resume", post(resume_torrent_handler))
         .route("/api/torrents/:id/recheck", post(recheck_torrent_handler))
         .route("/api/torrents/:id/reannounce", post(reannounce_torrent_handler))
+        .route("/api/torrents/:id/prewarm", post(prewarm_torrent_handler))
         .route("/api/torrents/:id/purge-cache", post(purge_cache_handler))
         .route("/api/torrents/:id/trackers", post(add_trackers_handler))
         .route(
@@ -110,7 +116,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/torrents/:id/files/:file_index/download",
-            get(download_file_handler),
+            get(download_file_handler).head(head_file_handler),
         )
         .route("/api/torrents/:id/playlist.m3u", get(playlist_m3u_handler))
         .route("/api/torrents/:id/archive", get(download_archive_handler))
@@ -350,6 +356,25 @@ async fn reannounce_torrent_handler(
     }
 }
 
+async fn prewarm_torrent_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let file_index = serde_json::from_slice::<PrewarmPayload>(&body)
+        .ok()
+        .and_then(|p| p.file_index);
+    match state.manager.prewarm_file(&id, file_index).await {
+        Some((idx, pieces)) => Json(serde_json::json!({
+            "ok": true,
+            "file_index": idx,
+            "prewarmed_pieces": pieces
+        }))
+        .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn purge_cache_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -427,6 +452,34 @@ struct RelayStreamState {
     global_end: u64,
     current_piece: Option<(usize, Arc<Vec<u8>>)>,
     prev_piece_to_release: Option<usize>,
+    first_chunk_sent: bool,
+}
+
+/// Instant zero-wait HTTP HEAD handler so ExoPlayer / VLC / MX probes learn `Content-Length`,
+/// `Accept-Ranges: bytes`, and `Content-Type` in <1 ms without blocking on piece 0.
+async fn head_file_handler(
+    State(state): State<AppState>,
+    Path((id, file_index)): Path<(String, usize)>,
+) -> Response {
+    let Some(rt) = state.manager.get_runtime(&id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(file) = rt.file_stream_info(file_index).await else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    let mime = mime_guess::from_path(&file.name)
+        .first_or_octet_stream()
+        .to_string();
+    let etag = format!("\"{id}-{file_index}-{}\"", file.length);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, file.length.to_string())
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap()
 }
 
 /// Zero-Disk Live Stream Relay (`200 OK` / `206 Partial Content`):
@@ -525,6 +578,7 @@ async fn download_file_handler(
         global_end,
         current_piece: None,
         prev_piece_to_release: None,
+        first_chunk_sent: false,
     };
 
     let chunk_stream = stream::unfold(initial_state, |mut st| async move {
@@ -569,13 +623,15 @@ async fn download_file_handler(
         let offset_in_piece = (st.cursor - piece_base) as usize;
         let avail_in_piece = piece_arc.len().saturating_sub(offset_in_piece);
         let remaining_in_req = (st.global_end - st.cursor + 1) as usize;
-        let to_send = avail_in_piece.min(remaining_in_req).min(256 * 1024);
+        let chunk_cap = if st.first_chunk_sent { 256 * 1024 } else { 64 * 1024 };
+        let to_send = avail_in_piece.min(remaining_in_req).min(chunk_cap);
 
         if to_send == 0 {
             return None;
         }
 
         let chunk = Bytes::copy_from_slice(&piece_arc[offset_in_piece..offset_in_piece + to_send]);
+        st.first_chunk_sent = true;
         st.cursor += to_send as u64;
         if offset_in_piece + to_send >= piece_arc.len() {
             st.prev_piece_to_release = Some(piece_idx);
@@ -591,6 +647,8 @@ async fn download_file_handler(
         .header(header::CONTENT_LENGTH, remaining.to_string())
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Accel-Buffering", "no")
         .header(header::CONTENT_DISPOSITION, disposition);
 
     if status == StatusCode::PARTIAL_CONTENT {

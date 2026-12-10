@@ -13,9 +13,10 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tracing::{debug, trace, warn};
 
-const MAX_PIPELINE_DEPTH: usize = 32;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(7);
-const READ_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_PIPELINE_DEPTH: usize = 128;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const READ_TIMEOUT: Duration = Duration::from_secs(25);
+const STALLED_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Runs the full BitTorrent Peer Wire + BEP 10 + BEP 9 (`ut_metadata`) + BEP 11 (`ut_pex`)
 /// session for a single peer connection, reacting instantaneously to on-demand HTTP stream cursors.
@@ -81,7 +82,7 @@ async fn run_peer_loop(
     // Dedicated cancel-safe reader task: `PeerMessage::read_from` performs multiple `read_exact`
     // calls, so running it in its own task ensures `tokio::select!` wakeups can NEVER drop a
     // BitTorrent frame mid-read and corrupt the TCP stream framing.
-    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(64);
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(256);
     let _reader_guard = AbortOnDrop(tokio::spawn(async move {
         loop {
             match PeerMessage::read_from(&mut reader).await {
@@ -129,6 +130,7 @@ async fn run_peer_loop(
     let mut requested_meta_pieces: HashSet<usize> = HashSet::new();
     let mut in_flight: HashSet<BlockRequest> = HashSet::new();
     let mut last_keepalive = Instant::now();
+    let mut last_block_progress = Instant::now();
     let mut buffered_bitfield: Option<Vec<u8>> = None;
     let mut buffered_have_all = false;
     let mut buffered_haves: Vec<u32> = Vec::new();
@@ -188,6 +190,7 @@ async fn run_peer_loop(
 
             // Fill piece block request pipeline if unchoked and client stream needs pieces
             if !peer_choking && needs_work {
+                let was_empty = in_flight.is_empty();
                 let headroom = MAX_PIPELINE_DEPTH.saturating_sub(in_flight.len());
                 if headroom > 0 {
                     let reqs = runtime
@@ -203,13 +206,16 @@ async fn run_peer_loop(
                         .await?;
                         in_flight.insert(req);
                     }
+                    if was_empty && !in_flight.is_empty() {
+                        last_block_progress = Instant::now();
+                    }
                 }
             }
         } else {
-            // Still missing Magnet metadata: request BEP 9 metadata pieces
+            // Still missing Magnet metadata: request up to 8 BEP 9 metadata pieces in parallel
             if let (Some(ext_id), Some(total_sz)) = (remote_ut_metadata_id, remote_metadata_size) {
                 let missing = runtime
-                    .next_missing_metadata_pieces(total_sz, &requested_meta_pieces, 4)
+                    .next_missing_metadata_pieces(total_sz, &requested_meta_pieces, 8)
                     .await;
                 for piece_idx in missing {
                     let req = MetadataMessage::Request { piece: piece_idx };
@@ -230,6 +236,20 @@ async fn run_peer_loop(
             last_keepalive = Instant::now();
         }
 
+        // Evict peers that hold in-flight requests without sending a single block for 8s
+        if !in_flight.is_empty() && last_block_progress.elapsed() >= STALLED_IN_FLIGHT_TIMEOUT {
+            release_all_in_flight(runtime, &mut in_flight).await;
+            return Ok(());
+        }
+
+        let wait_limit = if in_flight.is_empty() {
+            READ_TIMEOUT
+        } else {
+            STALLED_IN_FLIGHT_TIMEOUT
+                .saturating_sub(last_block_progress.elapsed())
+                .max(Duration::from_millis(250))
+        };
+
         // Wait for next incoming message (cancel-safe mpsc recv!), on-demand stream wake,
         // metadata arrival, or pause/stop.
         let msg = tokio::select! {
@@ -245,7 +265,7 @@ async fn run_peer_loop(
             _ = work_fut, if has_meta => {
                 continue;
             }
-            read_res = timeout(READ_TIMEOUT, msg_rx.recv()) => {
+            read_res = timeout(wait_limit, msg_rx.recv()) => {
                 match read_res {
                     Ok(Some(Ok(m))) => m,
                     Ok(Some(Err(e))) => {
@@ -257,7 +277,10 @@ async fn run_peer_loop(
                         return Ok(());
                     }
                     Err(_) => {
-                        release_all_in_flight(runtime, &mut in_flight).await;
+                        if !in_flight.is_empty() {
+                            release_all_in_flight(runtime, &mut in_flight).await;
+                            return Ok(());
+                        }
                         PeerMessage::KeepAlive.write_to(&mut writer).await?;
                         last_keepalive = Instant::now();
                         continue;
@@ -305,6 +328,7 @@ async fn run_peer_loop(
                 }
             }
             PeerMessage::Piece { index, begin, block } => {
+                last_block_progress = Instant::now();
                 let req = BlockRequest {
                     piece: index,
                     begin,

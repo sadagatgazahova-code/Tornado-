@@ -148,6 +148,21 @@ class ApiClient(
                 .build()
         )
 
+    suspend fun prewarm(id: String, fileIndex: Int? = null) {
+        val body = if (fileIndex != null) {
+            """{"file_index":$fileIndex}""".toRequestBody(jsonMedia)
+        } else {
+            "{}".toRequestBody(jsonMedia)
+        }
+        executeVoid(
+            Request.Builder()
+                .url("$baseUrl/api/torrents/$id/prewarm")
+                .withAuth()
+                .post(body)
+                .build()
+        )
+    }
+
     suspend fun purgeCache(id: String): PurgeCacheResponse =
         executeJson(
             Request.Builder()

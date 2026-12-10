@@ -145,6 +145,7 @@ import com.magflow.android.ui.theme.CinemaPalette
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -178,6 +179,7 @@ fun CinemaPlayerScreen(
     onSavePosition: (String, Long) -> Unit,
     onSwitchQuality: (CinemaQualityVariant, Long) -> Unit = { _, _ -> },
     onReannounce: (String) -> Unit = {},
+    onPrewarmFile: (String, Int) -> Unit = { _, _ -> },
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -252,10 +254,11 @@ fun CinemaPlayerScreen(
         }
     }
 
-    // Fast-start Media3 ExoPlayer tuned for BitTorrent HTTP/206 Range streaming + broad format support
+    // Fast-start Media3 ExoPlayer tuned for BitTorrent HTTP/206 Range streaming + Jellyfin FFmpeg AC3/DTS/EAC3 audio
     val player = remember {
         val okHttp = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
@@ -453,9 +456,11 @@ fun CinemaPlayerScreen(
         onDispose { player.removeListener(listener) }
     }
 
-    // Periodic progress, buffering timer, sleep timer & resume persistence loop
+    // Periodic progress, buffering timer, auto-reannounce, next-episode prewarm & resume loop
     LaunchedEffect(player, currentItem.id) {
         var tick = 0
+        var prewarmedNext = false
+        var autoReannouncedThisStall = false
         while (true) {
             if (!isScrubbing) {
                 positionMs = player.currentPosition.coerceAtLeast(0L)
@@ -466,11 +471,33 @@ fun CinemaPlayerScreen(
 
             tick++
             if (tick % 2 == 0) {
-                if (isBuffering) bufferingSeconds++ else bufferingSeconds = 0
+                if (isBuffering) {
+                    bufferingSeconds++
+                    // Auto-nudge swarm silently if stalled >= 4s with low peer count
+                    if (bufferingSeconds == 4 && !autoReannouncedThisStall) {
+                        val tid = currentItem.torrentId
+                        val peers = liveTorrent?.activePeers ?: 0
+                        if (tid != null && peers < 3) {
+                            autoReannouncedThisStall = true
+                            onReannounce(tid)
+                        }
+                    }
+                } else {
+                    bufferingSeconds = 0
+                    autoReannouncedThisStall = false
+                }
                 if (sleepTimerMode > 0 && isPlaying) {
                     sleepTimerMode--
                     if (sleepTimerMode == 0) {
                         player.pause()
+                    }
+                }
+                // Pre-warm next episode in RAM when >85% through current episode for zero-wait binge watching
+                if (!prewarmedNext && durationMs > 30_000L && positionMs > (durationMs * 85L) / 100L) {
+                    val nextItem = request.playlist.getOrNull(currentIndex + 1)
+                    if (nextItem?.torrentId != null && nextItem.fileIndex != null) {
+                        prewarmedNext = true
+                        onPrewarmFile(nextItem.torrentId, nextItem.fileIndex)
                     }
                 }
             }

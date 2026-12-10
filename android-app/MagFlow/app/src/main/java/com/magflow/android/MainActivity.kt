@@ -87,6 +87,7 @@ class MainActivity : ComponentActivity() {
                             onSavePosition = { id, pos -> viewModel.savePlaybackPosition(id, pos) },
                             onSwitchQuality = { variant, posMs -> viewModel.switchQualityVariant(variant, posMs) },
                             onReannounce = { tid -> viewModel.reannounce(tid) },
+                            onPrewarmFile = { tid, fIdx -> viewModel.prewarmFile(tid, fIdx) },
                             onClose = { viewModel.closeCinema() }
                         )
                     }

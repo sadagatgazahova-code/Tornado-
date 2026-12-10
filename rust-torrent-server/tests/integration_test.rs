@@ -187,6 +187,37 @@ async fn zero_disk_live_stream_relay_end_to_end() {
     }
     assert!(ready, "Magnet metadata did not resolve to Ready in time");
 
+    // 7b. Verify instant zero-wait HTTP HEAD probe returns Content-Length without pulling pieces
+    let head_resp = client
+        .head(format!(
+            "{base}/api/torrents/{info_hash_hex}/files/0/download?inline=1&token={token}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head_resp.headers().get("content-length").unwrap().to_str().unwrap(),
+        payload.len().to_string()
+    );
+    assert_eq!(
+        head_resp.headers().get("accept-ranges").unwrap().to_str().unwrap(),
+        "bytes"
+    );
+
+    // 7c. Verify explicit head+tail RAM prewarm endpoint succeeds
+    let prewarm_resp: serde_json::Value = client
+        .post(format!("{base}/api/torrents/{info_hash_hex}/prewarm"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "file_index": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prewarm_resp["ok"], serde_json::json!(true));
+
     // 8. Seek directly to middle piece (piece 2: bytes 65536..98303) via HTTP 206 Partial Content!
     let dl_seek = client
         .get(format!(

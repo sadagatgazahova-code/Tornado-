@@ -67,6 +67,9 @@ pub struct PieceScheduler {
     piece_availability: Vec<u32>,
     /// Live HTTP download / video stream cursors keyed by stream ID.
     stream_windows: HashMap<u64, StreamWindow>,
+    /// Explicit short-lived head/tail pre-warm pieces requested by the client right before playback.
+    prewarm_pieces: Vec<usize>,
+    prewarm_expires: Option<Instant>,
     lookahead_pieces: usize,
 }
 
@@ -108,6 +111,8 @@ impl PieceScheduler {
             peer_bitfields: HashMap::new(),
             piece_availability: vec![0; piece_count],
             stream_windows: HashMap::new(),
+            prewarm_pieces: Vec::new(),
+            prewarm_expires: None,
             lookahead_pieces,
         };
         sched.recompute_wanted_pieces();
@@ -152,11 +157,35 @@ impl PieceScheduler {
         }
     }
 
+    /// Schedules a tiny bounded set of pieces (e.g. head + tail of a video file) for immediate RAM
+    /// pre-warming before the player opens the HTTP Range connection. Automatically expires after `ttl`.
+    pub fn set_prewarm(&mut self, pieces: Vec<usize>, ttl: Duration) {
+        let max_idx = self.meta.pieces.len();
+        self.prewarm_pieces = pieces
+            .into_iter()
+            .filter(|&p| p < max_idx)
+            .collect();
+        self.prewarm_expires = if self.prewarm_pieces.is_empty() {
+            None
+        } else {
+            Some(Instant::now() + ttl)
+        };
+    }
+
+    fn has_active_prewarm(&self) -> bool {
+        if self.prewarm_pieces.is_empty() {
+            return false;
+        }
+        self.prewarm_expires
+            .map(|exp| Instant::now() < exp)
+            .unwrap_or(false)
+    }
+
     pub fn active_stream_count(&self) -> usize {
         self.stream_windows.len()
     }
 
-    /// Returns the set of piece indices currently protected by active HTTP streams
+    /// Returns the set of piece indices currently protected by active HTTP streams or prewarm
     /// (current piece + lookahead window), preventing premature RAM cache eviction.
     pub fn protected_pieces(&self) -> HashSet<usize> {
         let mut set = HashSet::new();
@@ -167,6 +196,11 @@ impl PieceScheduler {
             }
             if let Some(tail) = w.tail_hint_piece {
                 set.insert(tail);
+            }
+        }
+        if self.has_active_prewarm() {
+            for &p in &self.prewarm_pieces {
+                set.insert(p);
             }
         }
         set
@@ -262,6 +296,11 @@ impl PieceScheduler {
                 }
             }
             return false;
+        }
+        if self.has_active_prewarm() {
+            if self.prewarm_pieces.iter().any(|&p| !self.cached_pieces[p]) {
+                return true;
+            }
         }
         if self.on_demand_only {
             return false;
@@ -371,9 +410,11 @@ impl PieceScheduler {
         }
 
         let now = Instant::now();
-        let stale_timeout = Duration::from_secs(6);
-        // Use endgame duplication for urgent cursor pieces (first 2 pieces in priority list) so seeks/starts never stall!
-        let urgent_set: HashSet<usize> = priority_list.iter().take(2).copied().collect();
+        let stale_timeout = Duration::from_secs(2);
+        let urgent_stale_timeout = Duration::from_secs(1);
+        // Use aggressive endgame duplication for the first 3 urgent pieces (cursor, cursor+1, tail/moov)
+        // so slow peers can never stall 4K playback starts or seeks!
+        let urgent_set: HashSet<usize> = priority_list.iter().take(3).copied().collect();
         let mut requests = Vec::with_capacity(max_requests);
 
         for piece_idx in priority_list {
@@ -403,10 +444,15 @@ impl PieceScheduler {
                 if already_in_flight_on_peer.contains(&req) {
                     continue;
                 }
+                let block_timeout = if is_urgent {
+                    urgent_stale_timeout
+                } else {
+                    stale_timeout
+                };
                 let recently_requested = buf
                     .in_flight
                     .get(&begin)
-                    .map(|t| now.duration_since(*t) < stale_timeout)
+                    .map(|t| now.duration_since(*t) < block_timeout)
                     .unwrap_or(false);
                 if recently_requested && !is_urgent {
                     continue;
@@ -425,9 +471,9 @@ impl PieceScheduler {
 
         // 1. Live HTTP stream cursors (strictly in playback/transfer order!)
         if !self.stream_windows.is_empty() {
-            // Round-robin across concurrent streams so parallel Range streams progress evenly!
             let windows: Vec<&StreamWindow> = self.stream_windows.values().collect();
-            for offset in 0..=self.lookahead_pieces {
+            // First schedule immediate playback head (offset 0 & 1)
+            for offset in 0..=1usize.min(self.lookahead_pieces) {
                 for w in &windows {
                     let p = w.current_piece + offset;
                     if p <= w.end_piece
@@ -440,7 +486,8 @@ impl PieceScheduler {
                     }
                 }
             }
-            // Tail hint piece (e.g. MP4 moov atom / MKV cues at end of video file)
+            // Immediately prioritize tail hint piece (MP4 moov atom / MKV cues) right after head
+            // so ExoPlayer/video players parse duration & seek table in <1s instead of waiting for 48 pieces!
             for w in &windows {
                 if let Some(tail) = w.tail_hint_piece {
                     if !self.cached_pieces[tail]
@@ -451,10 +498,40 @@ impl PieceScheduler {
                     }
                 }
             }
+            // Remaining sequential lookahead window
+            for offset in 2..=self.lookahead_pieces {
+                for w in &windows {
+                    let p = w.current_piece + offset;
+                    if p <= w.end_piece
+                        && p < self.meta.pieces.len()
+                        && !self.cached_pieces[p]
+                        && peer_has.get(p).copied().unwrap_or(false)
+                        && seen.insert(p)
+                    {
+                        ordered.push(p);
+                    }
+                }
+            }
             return ordered;
         }
 
-        // 2. If strictly on-demand relay and no client is reading right now, don't pre-download anything!
+        // 2. Explicit short-lived head+tail prewarm (triggered by Android client right before Cinema opens)
+        if self.has_active_prewarm() {
+            for &p in &self.prewarm_pieces {
+                if p < self.meta.pieces.len()
+                    && !self.cached_pieces[p]
+                    && peer_has.get(p).copied().unwrap_or(false)
+                    && seen.insert(p)
+                {
+                    ordered.push(p);
+                }
+            }
+            if !ordered.is_empty() {
+                return ordered;
+            }
+        }
+
+        // 3. If strictly on-demand relay and no client is reading right now, don't pre-download anything!
         if self.on_demand_only {
             return ordered;
         }
@@ -553,10 +630,28 @@ mod tests {
         // With no active client stream in on-demand mode, 0 pieces are requested
         assert!(sched.next_requests_for_peer(&peer, &HashSet::new(), 4).is_empty());
 
-        // Client seeks directly to piece 10 -> scheduler immediately requests piece 10 first!
+        // Client seeks directly to piece 10 -> scheduler immediately requests piece 10, 11, then tail hint 15!
         sched.register_stream(1, 10, 15, Some(15));
-        let reqs = sched.next_requests_for_peer(&peer, &HashSet::new(), 2);
+        let reqs = sched.next_requests_for_peer(&peer, &HashSet::new(), 3);
         assert_eq!(reqs[0].piece, 10);
         assert_eq!(reqs[1].piece, 11);
+        assert_eq!(reqs[2].piece, 15);
+    }
+
+    #[test]
+    fn explicit_prewarm_schedules_head_and_tail_pieces() {
+        let data = vec![0x77u8; 16 * 16 * 1024];
+        let (raw, hash) = build_single_file_info_bytes("movie.mkv", &data, 16 * 1024);
+        let meta = TorrentMetainfo::from_info_bytes(&raw, Some(hash)).unwrap();
+        let peer: SocketAddr = "10.0.0.2:6881".parse().unwrap();
+
+        let mut sched = PieceScheduler::new(meta, true, true, None, 4 * 1024 * 1024);
+        sched.set_peer_have_all(peer);
+        assert!(!sched.needs_any_piece());
+
+        sched.set_prewarm(vec![0, 1, 15], Duration::from_secs(30));
+        assert!(sched.needs_any_piece());
+        let reqs = sched.next_requests_for_peer(&peer, &HashSet::new(), 3);
+        assert_eq!(reqs.iter().map(|r| r.piece).collect::<Vec<_>>(), vec![0, 1, 15]);
     }
 }

@@ -16,12 +16,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch, Notify, RwLock};
 use tracing::{info, warn};
 
-/// Default fallback open trackers added when a magnet link has zero trackers.
+/// Default fallback open trackers appended when a non-private magnet has few/blocked trackers.
 const FALLBACK_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
     "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://retracker.lanta-net.ru:2710/announce",
+    "http://bt.t-ru.org/ann?magnet",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +126,7 @@ pub struct ServerSettings {
 }
 
 fn default_ram_cache_mb() -> usize {
-    64
+    128
 }
 
 fn default_on_demand_only() -> bool {
@@ -132,11 +138,11 @@ impl Default for ServerSettings {
         Self {
             max_download_bps: 0, // unlimited
             max_upload_bps: 0,
-            max_peers_per_torrent: 60,
+            max_peers_per_torrent: 100,
             sequential_default: true,
             dht_enabled: true,
             pex_enabled: true,
-            ram_cache_mb: 64,
+            ram_cache_mb: 128,
             on_demand_only: true, // Zero-disk on-demand relay by default
         }
     }
@@ -196,7 +202,18 @@ pub fn is_media_filename(name: &str) -> bool {
             | "avi"
             | "ts"
             | "m2ts"
+            | "mts"
             | "flv"
+            | "wmv"
+            | "mpg"
+            | "mpeg"
+            | "vob"
+            | "ogv"
+            | "3gp"
+            | "3g2"
+            | "f4v"
+            | "asf"
+            | "rmvb"
             | "mp3"
             | "m4a"
             | "flac"
@@ -383,7 +400,7 @@ impl TorrentRuntime {
     /// Installs resolved BEP 9 / `.torrent` metadata purely into RAM (zero disk files created!).
     pub async fn install_metadata(&self, meta: TorrentMetainfo) {
         let cfg = self.settings.read().await.clone();
-        let ram_bytes = cfg.ram_cache_mb.clamp(8, 1024) * 1024 * 1024;
+        let ram_bytes = cfg.ram_cache_mb.clamp(16, 2048) * 1024 * 1024;
         let (name, file_count) = {
             let mut guard = self.inner.write().await;
             if guard.meta.is_some() {
@@ -664,6 +681,48 @@ impl TorrentRuntime {
             guard.recompute_status(self.is_stopped_or_paused());
         }
         self.work_notify.notify_waiters();
+    }
+
+    /// Pre-warms the head (first 2 pieces) and tail (last piece: MP4 moov / MKV cues) of a video
+    /// file in RAM for 30s so ExoPlayer starts playback instantaneously with zero disk writes.
+    pub async fn prewarm_file(&self, file_index: Option<usize>) -> Option<(usize, usize)> {
+        let (target_idx, piece_count) = {
+            let mut guard = self.inner.write().await;
+            let meta = guard.meta.as_ref()?;
+            let idx = match file_index {
+                Some(i) if i < meta.files.len() => i,
+                _ => meta
+                    .files
+                    .iter()
+                    .filter(|f| {
+                        let name = f
+                            .path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| f.display_path.clone());
+                        is_media_filename(&name)
+                    })
+                    .max_by_key(|f| f.length)
+                    .or_else(|| meta.files.iter().max_by_key(|f| f.length))
+                    .map(|f| f.index)?,
+            };
+            let (start, end) = meta.file_piece_range(idx)?;
+            let mut pieces = vec![start];
+            if start + 1 <= end {
+                pieces.push(start + 1);
+            }
+            if end > start + 1 {
+                pieces.push(end);
+            }
+            let count = pieces.len();
+            if let Some(sched) = guard.scheduler.as_mut() {
+                sched.set_prewarm(pieces, Duration::from_secs(30));
+            }
+            (idx, count)
+        };
+        self.work_notify.notify_waiters();
+        self.new_peer_notify.notify_waiters();
+        Some((target_idx, piece_count))
     }
 
     /// Reads `piece_idx` directly from RAM cache or waits for BitTorrent peers to deliver and SHA-1
@@ -958,7 +1017,7 @@ impl TorrentManager {
         listen_port: u16,
         enable_dht: bool,
     ) -> std::io::Result<Arc<Self>> {
-        Self::new_with_ram_cache(download_dir, listen_port, enable_dht, 64).await
+        Self::new_with_ram_cache(download_dir, listen_port, enable_dht, 128).await
     }
 
     pub async fn new_with_ram_cache(
@@ -983,7 +1042,7 @@ impl TorrentManager {
         let (events_tx, _) = broadcast::channel(256);
         let settings = Arc::new(RwLock::new(ServerSettings {
             dht_enabled: enable_dht,
-            ram_cache_mb: ram_cache_mb.clamp(8, 1024),
+            ram_cache_mb: ram_cache_mb.clamp(16, 2048),
             ..Default::default()
         }));
 
@@ -1051,8 +1110,8 @@ impl TorrentManager {
     }
 
     pub async fn update_settings(&self, mut new_settings: ServerSettings) -> ServerSettings {
-        new_settings.ram_cache_mb = new_settings.ram_cache_mb.clamp(8, 1024);
-        new_settings.max_peers_per_torrent = new_settings.max_peers_per_torrent.clamp(5, 250);
+        new_settings.ram_cache_mb = new_settings.ram_cache_mb.clamp(16, 2048);
+        new_settings.max_peers_per_torrent = new_settings.max_peers_per_torrent.clamp(5, 300);
         {
             let mut guard = self.settings.write().await;
             *guard = new_settings.clone();
@@ -1093,8 +1152,12 @@ impl TorrentManager {
 
         let seq = sequential.unwrap_or(self.settings.read().await.sequential_default);
         let mut trackers = parsed.trackers.clone();
-        if trackers.is_empty() && parsed.peer_addresses.is_empty() {
-            trackers.extend(FALLBACK_TRACKERS.iter().map(|s| s.to_string()));
+        if parsed.peer_addresses.is_empty() && trackers.len() < 3 {
+            for &tr in FALLBACK_TRACKERS {
+                if !trackers.iter().any(|existing| existing == tr) {
+                    trackers.push(tr.to_string());
+                }
+            }
         }
         let initial_peers: HashSet<SocketAddr> = parsed.peer_addresses.iter().copied().collect();
         let display_name = parsed
@@ -1328,9 +1391,11 @@ impl TorrentManager {
                         }
                     }
                 }
+                let active_peers = disc_rt.inner.read().await.connected_peers.len();
+                let wait_secs = if active_peers < 5 { 15 } else { 30 };
                 tokio::select! {
                     _ = disc_rt.reannounce_notify.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {},
                 }
             }
         });
@@ -1356,7 +1421,7 @@ impl TorrentManager {
                                 !g.connected_peers.contains_key(addr)
                                     && attempted
                                         .get(addr)
-                                        .map(|t| now.duration_since(*t) > Duration::from_secs(20))
+                                        .map(|t| now.duration_since(*t) > Duration::from_secs(12))
                                         .unwrap_or(true)
                             })
                             .collect();
@@ -1364,7 +1429,7 @@ impl TorrentManager {
                     };
 
                     let slots = max_peers.saturating_sub(active_count);
-                    for addr in candidates.into_iter().take(slots.min(16)) {
+                    for addr in candidates.into_iter().take(slots.min(32)) {
                         attempted.insert(addr, Instant::now());
                         let rt_p = runtime.clone();
                         tokio::spawn(async move {
@@ -1374,7 +1439,7 @@ impl TorrentManager {
                 }
                 tokio::select! {
                     _ = runtime.new_peer_notify.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
                 }
             }
         });
@@ -1484,6 +1549,12 @@ impl TorrentManager {
         rt.reannounce_notify.notify_waiters();
         rt.new_peer_notify.notify_waiters();
         true
+    }
+
+    /// Pre-warms head + tail pieces of a video file into RAM for instant Android ExoPlayer start.
+    pub async fn prewarm_file(&self, id: &str, file_index: Option<usize>) -> Option<(usize, usize)> {
+        let rt = self.get_runtime(id).await?;
+        rt.prewarm_file(file_index).await
     }
 
     /// Purges all unprotected pieces from RAM cache for a torrent and returns freed bytes.

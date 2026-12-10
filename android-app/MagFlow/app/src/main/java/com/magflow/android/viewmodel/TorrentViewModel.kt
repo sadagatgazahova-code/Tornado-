@@ -698,6 +698,10 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
         }
         if (playlist.isEmpty()) return
         val startIdx = playlist.indexOfFirst { it.fileIndex == clickedFileIndex }.coerceAtLeast(0)
+        // Fire immediate backend head+tail RAM prewarm so piece 0 & moov/cues are ready as ExoPlayer opens
+        viewModelScope.launch {
+            runCatching { client.prewarm(torrentId, clickedFileIndex) }
+        }
         _uiState.update {
             it.copy(
                 activeCinemaRequest = CinemaPlaybackRequest(
@@ -708,6 +712,13 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
                     initialSeekMs = initialSeekMs
                 )
             )
+        }
+    }
+
+    fun prewarmFile(torrentId: String, fileIndex: Int) {
+        val client = currentApiClient() ?: return
+        viewModelScope.launch {
+            runCatching { client.prewarm(torrentId, fileIndex) }
         }
     }
 
@@ -801,6 +812,7 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
                     .sortedByDescending { it.length }
                 val target = mediaFiles.firstOrNull() ?: resolved.files.maxByOrNull { it.length }
                 if (target != null) {
+                    runCatching { client.prewarm(resolved.id, target.index) }
                     openCinemaForTorrent(
                         torrentId = resolved.id,
                         torrentName = resolved.name,
