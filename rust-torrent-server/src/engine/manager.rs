@@ -9,6 +9,7 @@ use crate::protocol::metainfo::TorrentMetainfo;
 use crate::protocol::mse;
 use crate::protocol::tracker::{self, AnnounceEvent, AnnounceRequest};
 use crate::protocol::wire::{generate_peer_id, METADATA_PIECE_SIZE};
+use librqbit_utp::UtpSocketUdp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -280,6 +281,7 @@ struct PeerStats {
     client: String,
     downloaded_bytes: u64,
     uploaded_bytes: u64,
+    is_utp: bool,
 }
 
 struct TorrentInner {
@@ -346,6 +348,8 @@ pub struct TorrentRuntime {
     events_tx: broadcast::Sender<TorrentEvent>,
     settings: Arc<RwLock<ServerSettings>>,
     no_upload_flag: Arc<AtomicBool>,
+    plain_wins: AtomicU64,
+    mse_fallback_wins: AtomicU64,
 }
 
 impl TorrentRuntime {
@@ -357,9 +361,26 @@ impl TorrentRuntime {
         self.no_upload_flag.load(Ordering::Relaxed)
     }
 
-    pub async fn has_many_known_peers(&self) -> bool {
+    pub fn prefer_mse_first(&self) -> bool {
+        let mse = self.mse_fallback_wins.load(Ordering::Relaxed);
+        let plain = self.plain_wins.load(Ordering::Relaxed);
+        mse >= 5 && mse > plain.saturating_mul(2)
+    }
+
+    pub fn record_plain_win(&self) {
+        self.plain_wins.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_mse_fallback_win(&self) {
+        self.mse_fallback_wins.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub async fn is_peer_pool_near_full(&self) -> bool {
+        let max_peers = self.settings.read().await.max_peers_per_torrent;
+        let threshold = (max_peers * 85) / 100;
         let g = self.inner.read().await;
-        g.known_peers.len() > g.connected_peers.len().saturating_add(20)
+        g.connected_peers.len() >= threshold
+            && g.known_peers.len() > g.connected_peers.len().saturating_add(20)
     }
 
     pub async fn has_metadata(&self) -> bool {
@@ -491,7 +512,17 @@ impl TorrentRuntime {
     }
 
     pub async fn register_peer(&self, addr: SocketAddr, peer_id: [u8; 20]) {
-        let client_guess = String::from_utf8_lossy(&peer_id[..8]).to_string();
+        self.register_peer_with_transport(addr, peer_id, false).await;
+    }
+
+    pub async fn register_peer_with_transport(
+        &self,
+        addr: SocketAddr,
+        peer_id: [u8; 20],
+        is_utp: bool,
+    ) {
+        let base = String::from_utf8_lossy(&peer_id[..8]).to_string();
+        let client_guess = if is_utp { format!("{base} [uTP]") } else { base };
         let mut guard = self.inner.write().await;
         guard.connected_peers.insert(
             addr,
@@ -499,6 +530,7 @@ impl TorrentRuntime {
                 client: client_guess,
                 downloaded_bytes: 0,
                 uploaded_bytes: 0,
+                is_utp,
             },
         );
     }
@@ -516,6 +548,7 @@ impl TorrentRuntime {
                 client: client_guess,
                 downloaded_bytes: 0,
                 uploaded_bytes: 0,
+                is_utp: false,
             },
         );
         true
@@ -523,7 +556,11 @@ impl TorrentRuntime {
 
     pub async fn set_peer_client(&self, addr: SocketAddr, client: String) {
         if let Some(p) = self.inner.write().await.connected_peers.get_mut(&addr) {
-            p.client = client;
+            p.client = if p.is_utp {
+                format!("{client} [uTP]")
+            } else {
+                client
+            };
         }
     }
 
@@ -1063,6 +1100,7 @@ pub struct TorrentManager {
     peer_id: [u8; 20],
     started_at: Instant,
     dht: Option<Arc<DhtNode>>,
+    utp: Option<Arc<UtpSocketUdp>>,
     torrents: Arc<RwLock<HashMap<String, Arc<TorrentRuntime>>>>,
     settings: Arc<RwLock<ServerSettings>>,
     no_upload_flag: Arc<AtomicBool>,
@@ -1097,6 +1135,23 @@ impl TorrentManager {
             None
         };
 
+        // Start uTP (BEP 29 over UDP) transport for reaching NAT/firewalled residential peers
+        let utp = if listen_port > 0 {
+            let bind_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
+            match UtpSocketUdp::new_udp(bind_addr).await {
+                Ok(sock) => {
+                    info!("BitTorrent uTP (BEP 29 over UDP) transport enabled");
+                    Some(sock)
+                }
+                Err(e) => {
+                    warn!("uTP socket bind failed ({e}); continuing with TCP-only peers");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let (events_tx, _) = broadcast::channel(256);
         let initial_settings = ServerSettings {
             dht_enabled: enable_dht,
@@ -1112,6 +1167,7 @@ impl TorrentManager {
             peer_id: generate_peer_id(),
             started_at: Instant::now(),
             dht,
+            utp,
             torrents: Arc::new(RwLock::new(HashMap::new())),
             settings,
             no_upload_flag,
@@ -1203,8 +1259,10 @@ impl TorrentManager {
             let mut prev_dl: HashMap<String, u64> = HashMap::new();
             let mut prev_ul: HashMap<String, u64> = HashMap::new();
             let mut interval = tokio::time::interval(Duration::from_secs(1));
+            let mut tick_count: u64 = 0;
             loop {
                 interval.tick().await;
+                tick_count = tick_count.wrapping_add(1);
                 let list: Vec<Arc<TorrentRuntime>> =
                     tick_mgr.torrents.read().await.values().cloned().collect();
                 for rt in list {
@@ -1215,10 +1273,25 @@ impl TorrentManager {
                     prev_dl.insert(rt.id.clone(), cur_dl);
                     prev_ul.insert(rt.id.clone(), cur_ul);
 
-                    {
+                    let (active_tcp, active_utp, known) = {
                         let mut guard = rt.inner.write().await;
                         guard.download_bps = dl_bps;
                         guard.upload_bps = ul_bps;
+                        let utp_n = guard.connected_peers.values().filter(|p| p.is_utp).count();
+                        let tcp_n = guard.connected_peers.len().saturating_sub(utp_n);
+                        (tcp_n, utp_n, guard.known_peers.len())
+                    };
+                    if tick_count % 15 == 0 && known > 0 && !rt.is_stopped_or_paused() {
+                        info!(
+                            "Swarm {}: peers={} (tcp={}, utp={}) / known={} | dl={} KB/s | ul={} KB/s",
+                            &rt.id[..8.min(rt.id.len())],
+                            active_tcp + active_utp,
+                            active_tcp,
+                            active_utp,
+                            known,
+                            dl_bps / 1024,
+                            ul_bps / 1024
+                        );
                     }
                     let summary = rt.summary().await;
                     let _ = tick_mgr.events_tx.send(TorrentEvent::Progress { torrent: summary });
@@ -1358,6 +1431,8 @@ impl TorrentManager {
             events_tx: self.events_tx.clone(),
             settings: self.settings.clone(),
             no_upload_flag: self.no_upload_flag.clone(),
+            plain_wins: AtomicU64::new(0),
+            mse_fallback_wins: AtomicU64::new(0),
         });
 
         self.torrents.write().await.insert(id.clone(), runtime.clone());
@@ -1451,6 +1526,8 @@ impl TorrentManager {
             events_tx: self.events_tx.clone(),
             settings: self.settings.clone(),
             no_upload_flag: self.no_upload_flag.clone(),
+            plain_wins: AtomicU64::new(0),
+            mse_fallback_wins: AtomicU64::new(0),
         });
 
         runtime.install_metadata(meta).await;
@@ -1463,6 +1540,7 @@ impl TorrentManager {
         let peer_id = self.peer_id;
         let listen_port = self.listen_port;
         let dht = self.dht.clone();
+        let utp = self.utp.clone();
         let settings = self.settings.clone();
 
         // 1. Peer Discovery Loop (Trackers + DHT + instant manual reannounce)
@@ -1589,7 +1667,7 @@ impl TorrentManager {
 
             let dial_states: Arc<Mutex<HashMap<SocketAddr, DialState>>> =
                 Arc::new(Mutex::new(HashMap::new()));
-            let dial_sem = Arc::new(Semaphore::new(96));
+            let dial_sem = Arc::new(Semaphore::new(160));
 
             loop {
                 if runtime.removed.load(Ordering::Relaxed) {
@@ -1645,7 +1723,7 @@ impl TorrentManager {
 
                         retryable.sort_by_key(|(fails, ts, _)| (*fails, *ts));
 
-                        let batch_limit = slots.min(80);
+                        let batch_limit = slots.min(120);
                         let ordered = untried
                             .into_iter()
                             .chain(retryable.into_iter().map(|(_, _, addr)| addr))
@@ -1671,12 +1749,14 @@ impl TorrentManager {
                             }
                             let rt_p = runtime.clone();
                             let ds = dial_states.clone();
+                            let utp_p = utp.clone();
                             tokio::spawn(async move {
                                 let connected = run_peer_session(
                                     addr,
                                     rt_p,
                                     peer_id,
                                     listen_port,
+                                    utp_p,
                                     Some(permit),
                                 )
                                 .await;

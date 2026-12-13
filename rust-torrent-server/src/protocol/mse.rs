@@ -1,8 +1,8 @@
 //! BitTorrent Message Stream Encryption / Protocol Encryption (MSE/PE).
 //!
 //! Pure-Rust 768-bit Diffie-Hellman + RC4-drop1024 implementation compatible with
-//! libtorrent, qBittorrent, Transmission, and uTorrent. Enables connecting to peers
-//! that require encryption and bypasses ISP BitTorrent DPI throttling.
+//! libtorrent, qBittorrent, Transmission, and uTorrent. Generic over any Tokio
+//! `AsyncRead + AsyncWrite` transport (works identically over both TCP and uTP).
 
 use crate::protocol::magnet::InfoHash;
 use crate::protocol::wire::{Handshake, WireError, HANDSHAKE_LEN, PROTOCOL_STRING};
@@ -13,15 +13,16 @@ use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 
 const DH_KEY_LEN: usize = 96;
 const MAX_PAD_LEN: usize = 512;
 const MAX_IA_LEN: usize = 4096;
 const CRYPTO_PLAINTEXT: u32 = 0x01;
 const CRYPTO_RC4: u32 = 0x02;
+
+pub type DynPeerReader = Box<dyn AsyncRead + Unpin + Send>;
+pub type DynPeerWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// Official 768-bit BitTorrent MSE/PE Diffie-Hellman prime P (96 bytes big-endian).
 const DH_PRIME_HEX: &str = concat!(
@@ -165,11 +166,11 @@ pub enum MseError {
     InfoHashMismatch,
 }
 
-/// Async reader over either plaintext TCP or RC4-encrypted MSE TCP stream.
+/// Async reader over either plaintext or RC4-encrypted MSE stream (TCP or uTP).
 /// Supports already-decrypted prefix bytes (e.g. MSE Initial Payload `IA`) and
 /// raw buffered socket bytes without double-decryption.
-pub struct PeerReadHalf {
-    inner: OwnedReadHalf,
+pub struct PeerReadHalf<R> {
+    inner: R,
     plain_prefix: Vec<u8>,
     plain_pos: usize,
     raw_prefix: Vec<u8>,
@@ -177,8 +178,8 @@ pub struct PeerReadHalf {
     rc4: Option<Rc4>,
 }
 
-impl PeerReadHalf {
-    pub fn plain(inner: OwnedReadHalf) -> Self {
+impl<R> PeerReadHalf<R> {
+    pub fn plain(inner: R) -> Self {
         Self {
             inner,
             plain_prefix: Vec::new(),
@@ -189,12 +190,7 @@ impl PeerReadHalf {
         }
     }
 
-    pub fn new(
-        inner: OwnedReadHalf,
-        plain_prefix: Vec<u8>,
-        raw_prefix: Vec<u8>,
-        rc4: Option<Rc4>,
-    ) -> Self {
+    pub fn new(inner: R, plain_prefix: Vec<u8>, raw_prefix: Vec<u8>, rc4: Option<Rc4>) -> Self {
         Self {
             inner,
             plain_prefix,
@@ -206,7 +202,7 @@ impl PeerReadHalf {
     }
 }
 
-impl AsyncRead for PeerReadHalf {
+impl<R: AsyncRead + Unpin> AsyncRead for PeerReadHalf<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -260,18 +256,18 @@ impl AsyncRead for PeerReadHalf {
     }
 }
 
-/// Async writer over either plaintext TCP or RC4-encrypted MSE TCP stream.
-/// Encrypts each chunk exactly once into an internal staging buffer before writing to TCP,
+/// Async writer over either plaintext or RC4-encrypted MSE stream (TCP or uTP).
+/// Encrypts each chunk exactly once into an internal staging buffer before writing,
 /// guaranteeing RC4 keystream integrity across partial writes and `Poll::Pending`.
-pub struct PeerWriteHalf {
-    inner: OwnedWriteHalf,
+pub struct PeerWriteHalf<W> {
+    inner: W,
     rc4: Option<Rc4>,
     pending: Vec<u8>,
     pending_pos: usize,
 }
 
-impl PeerWriteHalf {
-    pub fn plain(inner: OwnedWriteHalf) -> Self {
+impl<W> PeerWriteHalf<W> {
+    pub fn plain(inner: W) -> Self {
         Self {
             inner,
             rc4: None,
@@ -280,7 +276,7 @@ impl PeerWriteHalf {
         }
     }
 
-    pub fn new(inner: OwnedWriteHalf, rc4: Option<Rc4>) -> Self {
+    pub fn new(inner: W, rc4: Option<Rc4>) -> Self {
         Self {
             inner,
             rc4,
@@ -288,7 +284,9 @@ impl PeerWriteHalf {
             pending_pos: 0,
         }
     }
+}
 
+impl<W: AsyncWrite + Unpin> PeerWriteHalf<W> {
     fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.pending_pos < self.pending.len() {
             match Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_pos..]) {
@@ -313,7 +311,7 @@ impl PeerWriteHalf {
     }
 }
 
-impl AsyncWrite for PeerWriteHalf {
+impl<W: AsyncWrite + Unpin> AsyncWrite for PeerWriteHalf<W> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -374,8 +372,8 @@ impl AsyncWrite for PeerWriteHalf {
 }
 
 /// Ensures `buf` has at least `needed` bytes by reading from `stream`.
-async fn ensure_bytes(
-    stream: &mut TcpStream,
+async fn ensure_bytes<S: AsyncRead + Unpin>(
+    stream: &mut S,
     buf: &mut Vec<u8>,
     needed: usize,
 ) -> Result<(), MseError> {
@@ -395,8 +393,8 @@ async fn ensure_bytes(
 
 /// Scans `stream` until `pattern` appears within `max_scan` bytes, returning the leftover bytes
 /// immediately following `pattern`.
-async fn scan_for_pattern(
-    stream: &mut TcpStream,
+async fn scan_for_pattern<S: AsyncRead + Unpin>(
+    stream: &mut S,
     pattern: &[u8],
     max_scan: usize,
 ) -> Result<Vec<u8>, MseError> {
@@ -421,13 +419,16 @@ async fn scan_for_pattern(
     }
 }
 
-/// Performs an outgoing MSE/PE initiator handshake (Steps 1–4) plus BitTorrent handshake exchange.
-/// Sends our 68-byte BitTorrent handshake inside the MSE Initial Payload (`IA`) for low latency.
-pub async fn outgoing_mse_handshake(
-    mut stream: TcpStream,
+/// Performs an outgoing MSE/PE initiator handshake (Steps 1–4) plus BitTorrent handshake exchange
+/// over any Tokio stream (TCP or uTP).
+pub async fn outgoing_mse_handshake<S>(
+    mut stream: S,
     info_hash: InfoHash,
     our_hs: &Handshake,
-) -> Result<(PeerReadHalf, PeerWriteHalf, Handshake, bool), MseError> {
+) -> Result<(PeerReadHalf<ReadHalf<S>>, PeerWriteHalf<WriteHalf<S>>, Handshake, bool), MseError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     // Step 1: A -> B: Ya (96B) || PadA (0..=64B)
     let (xa, ya) = generate_dh_keypair();
     let pad_a_len = (rand::random::<u8>() % 65) as usize;
@@ -498,7 +499,7 @@ pub async fn outgoing_mse_handshake(
         other => return Err(MseError::UnsupportedCrypto(other)),
     };
 
-    let (rx, tx) = stream.into_split();
+    let (rx, tx) = tokio::io::split(stream);
     let (read_rc4, write_rc4) = if encrypted {
         (Some(dec), Some(enc))
     } else {
@@ -518,18 +519,21 @@ pub async fn outgoing_mse_handshake(
 pub struct IncomingPeer {
     pub info_hash: InfoHash,
     pub remote_hs: Handshake,
-    pub reader: PeerReadHalf,
-    pub writer: PeerWriteHalf,
+    pub reader: DynPeerReader,
+    pub writer: DynPeerWriter,
     pub encrypted: bool,
 }
 
-/// Accepts an incoming BitTorrent TCP connection, automatically detecting either:
+/// Accepts an incoming BitTorrent connection (TCP or uTP), automatically detecting either:
 /// 1) Standard plaintext BitTorrent handshake (`\x13BitTorrent protocol`), OR
 /// 2) MSE/PE encrypted handshake (768-bit DH + RC4-drop1024), matched against `known_hashes`.
-pub async fn accept_incoming_peer(
-    mut stream: TcpStream,
+pub async fn accept_incoming_peer<S>(
+    mut stream: S,
     known_hashes: &[InfoHash],
-) -> Result<IncomingPeer, MseError> {
+) -> Result<IncomingPeer, MseError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     if known_hashes.is_empty() {
         return Err(MseError::UnknownInfoHash);
     }
@@ -546,12 +550,12 @@ pub async fn accept_incoming_peer(
         if !known_hashes.contains(&remote_hs.info_hash) {
             return Err(MseError::UnknownInfoHash);
         }
-        let (rx, tx) = stream.into_split();
+        let (rx, tx) = tokio::io::split(stream);
         return Ok(IncomingPeer {
             info_hash: remote_hs.info_hash,
             remote_hs,
-            reader: PeerReadHalf::plain(rx),
-            writer: PeerWriteHalf::plain(tx),
+            reader: Box::new(PeerReadHalf::plain(rx)),
+            writer: Box::new(PeerWriteHalf::plain(tx)),
             encrypted: false,
         });
     }
@@ -643,7 +647,7 @@ pub async fn accept_incoming_peer(
     enc.apply_in_place(&mut step4);
     stream.write_all(&step4).await?;
 
-    let (rx, tx) = stream.into_split();
+    let (rx, tx) = tokio::io::split(stream);
     let (read_rc4, write_rc4) = if encrypted {
         (Some(dec), Some(enc))
     } else {
@@ -660,8 +664,8 @@ pub async fn accept_incoming_peer(
     Ok(IncomingPeer {
         info_hash,
         remote_hs,
-        reader,
-        writer,
+        reader: Box::new(reader),
+        writer: Box::new(writer),
         encrypted,
     })
 }
@@ -670,7 +674,7 @@ pub async fn accept_incoming_peer(
 mod tests {
     use super::*;
     use crate::protocol::wire::PeerMessage;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn rc4_standard_vector_and_roundtrip() {

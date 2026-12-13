@@ -1,77 +1,88 @@
 use crate::engine::manager::TorrentRuntime;
 use crate::engine::scheduler::BlockRequest;
 use crate::protocol::metainfo::TorrentMetainfo;
-use crate::protocol::mse::{self, PeerReadHalf, PeerWriteHalf};
+use crate::protocol::mse::{self, DynPeerReader, DynPeerWriter};
 use crate::protocol::wire::{
     decode_pex_added_peers, ExtendedHandshake, Handshake, MetadataMessage, PeerMessage,
     LOCAL_EXT_UT_METADATA, LOCAL_EXT_UT_PEX, METADATA_PIECE_SIZE,
 };
+use librqbit_utp::UtpSocketUdp;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::timeout;
 use tracing::{debug, trace, warn};
 
-const MAX_PIPELINE_DEPTH: usize = 160;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PIPELINE_DEPTH: usize = 250;
+const PIPELINE_REFILL_BATCH: usize = 16;
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const UTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 const READ_TIMEOUT: Duration = Duration::from_secs(25);
 const STALLED_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
-const INTERESTED_GRACE_PERIOD: Duration = Duration::from_secs(15);
-const CHOKED_ROTATION_AGE: Duration = Duration::from_secs(35);
+const INTERESTED_GRACE_PERIOD: Duration = Duration::from_secs(30);
+const CHOKED_ROTATION_AGE: Duration = Duration::from_secs(90);
 
-/// Connects to an outgoing peer using MSE/PE encryption first (for remote peers) with instant
-/// fallback to plaintext BitTorrent handshake. Loopback peers use plaintext directly so local
-/// test seeders succeed on the first accept.
+type ConnectedPeer = (DynPeerReader, DynPeerWriter, Handshake, bool);
+
+/// Connects to an outgoing peer using Happy-Eyeballs racing across TCP and uTP (BEP 29 over UDP),
+/// with adaptive Plaintext <-> MSE/PE encryption fallback. Loopback peers connect directly over
+/// plain TCP so local test seeders succeed on the first accept.
 ///
-/// Returns `true` if TCP + BitTorrent handshake succeeded, or `false` if dialing/handshake failed.
+/// Returns `true` if transport + BitTorrent handshake succeeded, or `false` if dialing failed.
 pub async fn run_peer_session(
     addr: SocketAddr,
     runtime: Arc<TorrentRuntime>,
     peer_id: [u8; 20],
     listen_port: u16,
+    utp: Option<Arc<UtpSocketUdp>>,
     dial_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> bool {
     let our_hs = Handshake::new(runtime.info_hash, peer_id);
 
-    let (reader, writer, remote_hs) = if addr.ip().is_loopback() {
-        let Some(conn) = connect_plain(addr, &our_hs).await else {
-            return false;
-        };
-        conn
+    let connected = if addr.ip().is_loopback() {
+        connect_tcp_plain_only(addr, &our_hs).await
     } else {
-        // Step 1: Connect TCP once; if unreachable/timed out, do not waste time on a second dial.
-        let Ok(Ok(stream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await else {
-            return false;
+        let tcp_fut = connect_tcp_adaptive(addr, &our_hs, &runtime);
+        let utp_fut = async {
+            let utp_sock = utp?;
+            // 250ms Happy-Eyeballs stagger: reachable TCP peers win first with zero UDP overhead,
+            // while NAT/firewalled peers immediately get reached via uTP without waiting for TCP timeout!
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            connect_utp_adaptive(&utp_sock, addr, &our_hs, &runtime).await
         };
-        let _ = stream.set_nodelay(true);
+        tokio::pin!(tcp_fut);
+        tokio::pin!(utp_fut);
 
-        // Step 2: Prefer MSE/PE encrypted handshake (unlocks encryption-required peers & defeats DPI).
-        match timeout(
-            CONNECT_TIMEOUT,
-            mse::outgoing_mse_handshake(stream, runtime.info_hash, &our_hs),
-        )
-        .await
-        {
-            Ok(Ok((r, w, hs, _encrypted))) => (r, w, hs),
-            _ => {
-                // Peer rejected MSE/PE or only speaks plaintext: immediately retry with plain TCP.
-                let Some(conn) = connect_plain(addr, &our_hs).await else {
-                    return false;
-                };
-                conn
-            }
+        tokio::select! {
+            res = &mut tcp_fut => match res {
+                Some(conn) => Some(conn),
+                None => utp_fut.await,
+            },
+            res = &mut utp_fut => match res {
+                Some(conn) => Some(conn),
+                None => tcp_fut.await,
+            },
         }
+    };
+
+    let Some((reader, writer, remote_hs, is_utp)) = connected else {
+        return false;
     };
 
     if remote_hs.info_hash != runtime.info_hash {
         return false;
     }
 
-    runtime.register_peer(addr, remote_hs.peer_id).await;
-    // Handshake succeeded: release dial concurrency permit immediately so up to max_peers_per_torrent
-    // connections can remain active while other peers continue dialing.
+    runtime
+        .register_peer_with_transport(addr, remote_hs.peer_id, is_utp)
+        .await;
+    // Handshake succeeded: release dial concurrency permit immediately so active peers can scale
+    // freely up to `max_peers_per_torrent` while other peers keep dialing.
     drop(dial_permit);
 
     let res = run_peer_loop(reader, writer, addr, &runtime, remote_hs, listen_port).await;
@@ -83,21 +94,20 @@ pub async fn run_peer_session(
     true
 }
 
-async fn connect_plain(
-    addr: SocketAddr,
+async fn finish_plain_handshake<S>(
+    mut stream: S,
     our_hs: &Handshake,
-) -> Option<(PeerReadHalf, PeerWriteHalf, Handshake)> {
-    let Ok(Ok(mut stream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await else {
-        return None;
-    };
-    let _ = stream.set_nodelay(true);
-
-    timeout(CONNECT_TIMEOUT, our_hs.write_to(&mut stream))
+    is_utp: bool,
+) -> Option<ConnectedPeer>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    timeout(HANDSHAKE_TIMEOUT, our_hs.write_to(&mut stream))
         .await
         .ok()?
         .ok()?;
 
-    let remote_hs = timeout(CONNECT_TIMEOUT, Handshake::read_from(&mut stream))
+    let remote_hs = timeout(HANDSHAKE_TIMEOUT, Handshake::read_from(&mut stream))
         .await
         .ok()?
         .ok()?;
@@ -106,19 +116,127 @@ async fn connect_plain(
         return None;
     }
 
-    let (rx, tx) = stream.into_split();
-    Some((PeerReadHalf::plain(rx), PeerWriteHalf::plain(tx), remote_hs))
+    let (rx, tx) = tokio::io::split(stream);
+    Some((Box::new(rx), Box::new(tx), remote_hs, is_utp))
 }
 
-/// Runs a BitTorrent peer session for an already-accepted incoming TCP connection (plain or MSE/PE).
+async fn finish_mse_handshake<S>(
+    stream: S,
+    our_hs: &Handshake,
+    is_utp: bool,
+) -> Option<ConnectedPeer>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (r, w, hs, _encrypted) = timeout(
+        HANDSHAKE_TIMEOUT,
+        mse::outgoing_mse_handshake(stream, our_hs.info_hash, our_hs),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    Some((Box::new(r), Box::new(w), hs, is_utp))
+}
+
+async fn connect_tcp_plain_only(addr: SocketAddr, our_hs: &Handshake) -> Option<ConnectedPeer> {
+    let stream = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let _ = stream.set_nodelay(true);
+    finish_plain_handshake(stream, our_hs, false).await
+}
+
+async fn connect_tcp_adaptive(
+    addr: SocketAddr,
+    our_hs: &Handshake,
+    runtime: &TorrentRuntime,
+) -> Option<ConnectedPeer> {
+    let stream = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let _ = stream.set_nodelay(true);
+
+    if runtime.prefer_mse_first() {
+        if let Some(conn) = finish_mse_handshake(stream, our_hs, false).await {
+            return Some(conn);
+        }
+        let retry = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .ok()?
+            .ok()?;
+        let _ = retry.set_nodelay(true);
+        let conn = finish_plain_handshake(retry, our_hs, false).await?;
+        runtime.record_plain_win();
+        return Some(conn);
+    }
+
+    // Fast 1-RTT plaintext path (zero DH CPU overhead, zero libtorrent reconnect penalty).
+    if let Some(conn) = finish_plain_handshake(stream, our_hs, false).await {
+        runtime.record_plain_win();
+        return Some(conn);
+    }
+
+    // TCP connected OK, but plaintext handshake was rejected (encryption-required peer or DPI):
+    // immediately reconnect with MSE/PE encrypted handshake!
+    let retry = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let _ = retry.set_nodelay(true);
+    let conn = finish_mse_handshake(retry, our_hs, false).await?;
+    runtime.record_mse_fallback_win();
+    Some(conn)
+}
+
+async fn connect_utp_adaptive(
+    utp: &Arc<UtpSocketUdp>,
+    addr: SocketAddr,
+    our_hs: &Handshake,
+    runtime: &TorrentRuntime,
+) -> Option<ConnectedPeer> {
+    let stream = timeout(UTP_CONNECT_TIMEOUT, utp.connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+
+    if runtime.prefer_mse_first() {
+        if let Some(conn) = finish_mse_handshake(stream, our_hs, true).await {
+            return Some(conn);
+        }
+        let retry = timeout(UTP_CONNECT_TIMEOUT, utp.connect(addr))
+            .await
+            .ok()?
+            .ok()?;
+        let conn = finish_plain_handshake(retry, our_hs, true).await?;
+        runtime.record_plain_win();
+        return Some(conn);
+    }
+
+    if let Some(conn) = finish_plain_handshake(stream, our_hs, true).await {
+        runtime.record_plain_win();
+        return Some(conn);
+    }
+
+    let retry = timeout(UTP_CONNECT_TIMEOUT, utp.connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let conn = finish_mse_handshake(retry, our_hs, true).await?;
+    runtime.record_mse_fallback_win();
+    Some(conn)
+}
+
+/// Runs a BitTorrent peer session for an already-accepted incoming connection (plain or MSE/PE).
 pub async fn run_incoming_peer_session(
     addr: SocketAddr,
     runtime: Arc<TorrentRuntime>,
     remote_hs: Handshake,
     peer_id: [u8; 20],
     listen_port: u16,
-    reader: PeerReadHalf,
-    mut writer: PeerWriteHalf,
+    reader: DynPeerReader,
+    mut writer: DynPeerWriter,
 ) {
     if runtime.is_stopped_or_paused() {
         return;
@@ -131,7 +249,7 @@ pub async fn run_incoming_peer_session(
     }
 
     let our_hs = Handshake::new(runtime.info_hash, peer_id);
-    if timeout(CONNECT_TIMEOUT, our_hs.write_to(&mut writer))
+    if timeout(HANDSHAKE_TIMEOUT, our_hs.write_to(&mut writer))
         .await
         .ok()
         .and_then(|r| r.ok())
@@ -148,7 +266,7 @@ pub async fn run_incoming_peer_session(
     runtime.unregister_peer(&addr).await;
 }
 
-/// Ensures the background TCP frame reader task is aborted whenever `run_peer_loop` exits.
+/// Ensures the background frame reader task is aborted whenever `run_peer_loop` exits.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -157,9 +275,24 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct PeerLoopState {
+    peer_choking: bool,
+    peer_interested: bool,
+    peer_downloaded_bytes: u64,
+    stall_strikes: u8,
+    remote_ut_metadata_id: Option<u8>,
+    remote_metadata_size: Option<usize>,
+    requested_meta_pieces: HashSet<usize>,
+    in_flight: HashSet<BlockRequest>,
+    last_block_progress: Instant,
+    buffered_bitfield: Option<Vec<u8>>,
+    buffered_have_all: bool,
+    buffered_haves: Vec<u32>,
+}
+
 async fn run_peer_loop(
-    mut reader: PeerReadHalf,
-    mut writer: PeerWriteHalf,
+    mut reader: DynPeerReader,
+    mut writer: DynPeerWriter,
     addr: SocketAddr,
     runtime: &Arc<TorrentRuntime>,
     remote_hs: Handshake,
@@ -167,8 +300,8 @@ async fn run_peer_loop(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Dedicated cancel-safe reader task: `PeerMessage::read_from` performs multiple `read_exact`
     // calls, so running it in its own task ensures `tokio::select!` wakeups can NEVER drop a
-    // BitTorrent frame mid-read and corrupt TCP/RC4 framing.
-    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(256);
+    // BitTorrent frame mid-read and corrupt TCP/uTP/RC4 framing.
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(512);
     let _reader_guard = AbortOnDrop(tokio::spawn(async move {
         loop {
             match PeerMessage::read_from(&mut reader).await {
@@ -222,25 +355,28 @@ async fn run_peer_loop(
     }
 
     let connected_at = Instant::now();
-    let mut peer_choking = true;
     let mut am_interested = false;
-    let mut peer_interested = false;
-    let mut peer_downloaded_bytes: u64 = 0;
     let mut idle_since: Option<Instant> = None;
-    let mut stall_strikes: u8 = 0;
-    let mut remote_ut_metadata_id: Option<u8> = None;
-    let mut remote_metadata_size: Option<usize> = None;
-    let mut requested_meta_pieces: HashSet<usize> = HashSet::new();
-    let mut in_flight: HashSet<BlockRequest> = HashSet::new();
     let mut last_keepalive = Instant::now();
-    let mut last_block_progress = Instant::now();
-    let mut buffered_bitfield: Option<Vec<u8>> = None;
-    let mut buffered_have_all = false;
-    let mut buffered_haves: Vec<u32> = Vec::new();
+    let mut st = PeerLoopState {
+        peer_choking: true,
+        peer_interested: false,
+        peer_downloaded_bytes: 0,
+        stall_strikes: 0,
+        remote_ut_metadata_id: None,
+        remote_metadata_size: None,
+        requested_meta_pieces: HashSet::new(),
+        in_flight: HashSet::new(),
+        last_block_progress: Instant::now(),
+        buffered_bitfield: None,
+        buffered_have_all: false,
+        buffered_haves: Vec::new(),
+    };
 
     let mut pause_rx = runtime.state_watch.clone();
     let meta_notify = runtime.metadata_ready_notify.clone();
     let work_notify = runtime.work_notify.clone();
+    let mut req_write_buf: Vec<u8> = Vec::with_capacity(MAX_PIPELINE_DEPTH * 17);
 
     loop {
         if runtime.is_stopped_or_paused() {
@@ -275,15 +411,15 @@ async fn run_peer_loop(
                 }
                 sent_bitfield = true;
             }
-            if let Some(bf) = buffered_bitfield.take() {
+            if let Some(bf) = st.buffered_bitfield.take() {
                 runtime.peer_bitfield(addr, &bf).await;
             }
-            if buffered_have_all {
-                buffered_have_all = false;
+            if st.buffered_have_all {
+                st.buffered_have_all = false;
                 runtime.peer_have_all(addr).await;
             }
-            if !buffered_haves.is_empty() {
-                for p in buffered_haves.drain(..) {
+            if !st.buffered_haves.is_empty() {
+                for p in st.buffered_haves.drain(..) {
                     runtime.peer_have(addr, p as usize).await;
                 }
             }
@@ -295,8 +431,8 @@ async fn run_peer_loop(
                     PeerMessage::Interested.write_to(&mut writer).await?;
                     am_interested = true;
                 }
-            } else if am_interested && in_flight.is_empty() {
-                // Keep our unchoked upload slot warm across momentary Range-request gaps (15s grace)
+            } else if am_interested && st.in_flight.is_empty() {
+                // Keep our unchoked upload slot warm across momentary Range-request gaps (30s grace)
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= INTERESTED_GRACE_PERIOD {
                     PeerMessage::NotInterested.write_to(&mut writer).await?;
@@ -305,45 +441,53 @@ async fn run_peer_loop(
                 }
             }
 
-            // Rotate out persistently choked peers that delivered 0 bytes when plenty of fresh
-            // peers wait in the pool, freeing slots for real seeders.
-            if peer_choking
-                && peer_downloaded_bytes == 0
+            // Only rotate out a persistently choked 0-byte peer when we are ACTUALLY downloading
+            // AND our active peer table is near capacity (>= 85% of max_peers_per_torrent).
+            // Never evict live peers when we still have empty slots!
+            if needs_work
+                && st.peer_choking
+                && st.peer_downloaded_bytes == 0
                 && connected_at.elapsed() >= CHOKED_ROTATION_AGE
-                && runtime.has_many_known_peers().await
+                && runtime.is_peer_pool_near_full().await
             {
-                release_all_in_flight(runtime, &mut in_flight).await;
+                release_all_in_flight(runtime, &mut st.in_flight).await;
                 return Ok(());
             }
 
-            // Fill piece block request pipeline if unchoked and client stream needs pieces
-            if !peer_choking && needs_work {
-                let was_empty = in_flight.is_empty();
-                let headroom = MAX_PIPELINE_DEPTH.saturating_sub(in_flight.len());
-                if headroom > 0 {
+            // Fill piece block request pipeline in a single coalesced write (20x fewer packets)
+            if !st.peer_choking && needs_work {
+                let headroom = MAX_PIPELINE_DEPTH.saturating_sub(st.in_flight.len());
+                if st.in_flight.is_empty() || headroom >= PIPELINE_REFILL_BATCH {
+                    let was_empty = st.in_flight.is_empty();
                     let reqs = runtime
-                        .next_block_requests(&addr, &in_flight, headroom)
+                        .next_block_requests(&addr, &st.in_flight, headroom)
                         .await;
-                    for req in reqs {
-                        PeerMessage::Request {
-                            index: req.piece,
-                            begin: req.begin,
-                            length: req.length,
+                    if !reqs.is_empty() {
+                        req_write_buf.clear();
+                        for req in reqs {
+                            let encoded = PeerMessage::Request {
+                                index: req.piece,
+                                begin: req.begin,
+                                length: req.length,
+                            }
+                            .encode();
+                            req_write_buf.extend_from_slice(&encoded);
+                            st.in_flight.insert(req);
                         }
-                        .write_to(&mut writer)
-                        .await?;
-                        in_flight.insert(req);
-                    }
-                    if was_empty && !in_flight.is_empty() {
-                        last_block_progress = Instant::now();
+                        writer.write_all(&req_write_buf).await?;
+                        if was_empty && !st.in_flight.is_empty() {
+                            st.last_block_progress = Instant::now();
+                        }
                     }
                 }
             }
         } else {
             // Still missing Magnet metadata: request up to 8 BEP 9 metadata pieces in parallel
-            if let (Some(ext_id), Some(total_sz)) = (remote_ut_metadata_id, remote_metadata_size) {
+            if let (Some(ext_id), Some(total_sz)) =
+                (st.remote_ut_metadata_id, st.remote_metadata_size)
+            {
                 let missing = runtime
-                    .next_missing_metadata_pieces(total_sz, &requested_meta_pieces, 8)
+                    .next_missing_metadata_pieces(total_sz, &st.requested_meta_pieces, 8)
                     .await;
                 for piece_idx in missing {
                     let req = MetadataMessage::Request { piece: piece_idx };
@@ -353,39 +497,40 @@ async fn run_peer_loop(
                     }
                     .write_to(&mut writer)
                     .await?;
-                    requested_meta_pieces.insert(piece_idx);
+                    st.requested_meta_pieces.insert(piece_idx);
                 }
             }
         }
 
-        // Periodic KeepAlive every 60s to keep warm peer sockets alive during zero-disk idle
-        if last_keepalive.elapsed() >= Duration::from_secs(60) {
+        // Periodic KeepAlive every 45s to keep warm peer sockets alive during zero-disk idle
+        if last_keepalive.elapsed() >= Duration::from_secs(45) {
             PeerMessage::KeepAlive.write_to(&mut writer).await?;
             last_keepalive = Instant::now();
         }
 
         // Release stalled in-flight requests after 10s without progress; allow 1 recovery strike
         // before disconnecting so fast seeders aren't dropped on transient congestion.
-        if !in_flight.is_empty() && last_block_progress.elapsed() >= STALLED_IN_FLIGHT_TIMEOUT {
-            release_all_in_flight(runtime, &mut in_flight).await;
-            stall_strikes += 1;
-            if stall_strikes >= 2 {
+        if !st.in_flight.is_empty() && st.last_block_progress.elapsed() >= STALLED_IN_FLIGHT_TIMEOUT
+        {
+            release_all_in_flight(runtime, &mut st.in_flight).await;
+            st.stall_strikes += 1;
+            if st.stall_strikes >= 2 {
                 return Ok(());
             }
-            last_block_progress = Instant::now();
+            st.last_block_progress = Instant::now();
         }
 
-        let wait_limit = if in_flight.is_empty() {
+        let wait_limit = if st.in_flight.is_empty() {
             READ_TIMEOUT
         } else {
             STALLED_IN_FLIGHT_TIMEOUT
-                .saturating_sub(last_block_progress.elapsed())
+                .saturating_sub(st.last_block_progress.elapsed())
                 .max(Duration::from_millis(250))
         };
 
         // Wait for next incoming message (cancel-safe mpsc recv!), on-demand stream wake,
         // metadata arrival, or pause/stop.
-        let msg = tokio::select! {
+        let first_msg = tokio::select! {
             _ = pause_rx.changed() => {
                 if runtime.is_stopped_or_paused() {
                     break;
@@ -402,21 +547,21 @@ async fn run_peer_loop(
                 match read_res {
                     Ok(Some(Ok(m))) => m,
                     Ok(Some(Err(e))) => {
-                        release_all_in_flight(runtime, &mut in_flight).await;
+                        release_all_in_flight(runtime, &mut st.in_flight).await;
                         return Err(Box::new(e));
                     }
                     Ok(None) => {
-                        release_all_in_flight(runtime, &mut in_flight).await;
+                        release_all_in_flight(runtime, &mut st.in_flight).await;
                         return Ok(());
                     }
                     Err(_) => {
-                        if !in_flight.is_empty() {
-                            release_all_in_flight(runtime, &mut in_flight).await;
-                            stall_strikes += 1;
-                            if stall_strikes >= 2 {
+                        if !st.in_flight.is_empty() {
+                            release_all_in_flight(runtime, &mut st.in_flight).await;
+                            st.stall_strikes += 1;
+                            if st.stall_strikes >= 2 {
                                 return Ok(());
                             }
-                            last_block_progress = Instant::now();
+                            st.last_block_progress = Instant::now();
                             continue;
                         }
                         PeerMessage::KeepAlive.write_to(&mut writer).await?;
@@ -427,194 +572,244 @@ async fn run_peer_loop(
             }
         };
 
-        match msg {
-            PeerMessage::KeepAlive => {}
-            PeerMessage::Choke => {
-                peer_choking = true;
-                release_all_in_flight(runtime, &mut in_flight).await;
-            }
-            PeerMessage::Unchoke => {
-                peer_choking = false;
-            }
-            PeerMessage::Interested => {
-                peer_interested = true;
-                // Stealth zero-upload mode: never unchoke leechers so we spend 0 B/s uploading.
-                if !runtime.no_upload_enabled() {
-                    PeerMessage::Unchoke.write_to(&mut writer).await?;
-                }
-            }
-            PeerMessage::NotInterested => {
-                peer_interested = false;
-            }
-            PeerMessage::Bitfield(bits) => {
-                if runtime.has_metadata().await {
-                    runtime.peer_bitfield(addr, &bits).await;
-                } else {
-                    buffered_bitfield = Some(bits);
-                }
-            }
-            PeerMessage::HaveAll => {
-                if runtime.has_metadata().await {
-                    runtime.peer_have_all(addr).await;
-                } else {
-                    buffered_have_all = true;
-                }
-            }
-            PeerMessage::HaveNone => {}
-            PeerMessage::Have(piece_idx) => {
-                if runtime.has_metadata().await {
-                    runtime.peer_have(addr, piece_idx as usize).await;
-                } else {
-                    buffered_haves.push(piece_idx);
-                }
-            }
-            PeerMessage::Piece { index, begin, block } => {
-                last_block_progress = Instant::now();
-                stall_strikes = 0;
-                peer_downloaded_bytes += block.len() as u64;
-                let req = BlockRequest {
-                    piece: index,
-                    begin,
-                    length: block.len() as u32,
-                };
-                in_flight.remove(&req);
-                runtime.on_block_received(addr, index as usize, begin, &block).await;
-            }
-            PeerMessage::RejectRequest { index, begin, length } => {
-                let req = BlockRequest {
-                    piece: index,
-                    begin,
-                    length,
-                };
-                in_flight.remove(&req);
-                runtime.release_block_request(req).await;
-            }
-            PeerMessage::Request { index, begin, length } => {
-                if runtime.no_upload_enabled() {
-                    // Never upload piece blocks in stealth zero-upload mode.
-                    if remote_hs.supports_fast() {
-                        PeerMessage::RejectRequest {
-                            index,
-                            begin,
-                            length,
-                        }
-                        .write_to(&mut writer)
+        handle_peer_message(first_msg, addr, runtime, &remote_hs, &mut writer, &mut st).await?;
+
+        // Drain up to 31 additional already-buffered messages before refilling pipeline,
+        // slashing global RwLock acquisitions and outgoing syscall rate by >10x at high speeds!
+        for _ in 0..31 {
+            match msg_rx.try_recv() {
+                Ok(Ok(next_msg)) => {
+                    handle_peer_message(next_msg, addr, runtime, &remote_hs, &mut writer, &mut st)
                         .await?;
-                    }
-                } else if peer_interested && length <= 64 * 1024 {
-                    if let Some(block) = runtime
-                        .read_verified_slice(index as usize, begin, length)
-                        .await
-                    {
-                        let len = block.len() as u64;
-                        PeerMessage::Piece { index, begin, block }
-                            .write_to(&mut writer)
-                            .await?;
-                        runtime.record_uploaded(addr, len).await;
-                    }
                 }
-            }
-            PeerMessage::Extended { ext_id, payload } => {
-                if ext_id == 0 {
-                    if let Ok(ext) = ExtendedHandshake::decode(&payload) {
-                        remote_ut_metadata_id = ext.ut_metadata_id;
-                        remote_metadata_size = ext.metadata_size;
-                        if let Some(client) = ext.client_version {
-                            runtime.set_peer_client(addr, client).await;
-                        }
-                        debug!(
-                            "Peer {addr} ext handshake: ut_metadata={:?}, meta_size={:?}",
-                            remote_ut_metadata_id, remote_metadata_size
-                        );
-                    }
-                } else if ext_id == LOCAL_EXT_UT_METADATA {
-                    if let Ok(meta_msg) = MetadataMessage::decode(&payload) {
-                        match meta_msg {
-                            MetadataMessage::Data {
-                                piece,
-                                total_size,
-                                data,
-                            } => {
-                                let eff_total = if total_size > 0 {
-                                    total_size
-                                } else {
-                                    remote_metadata_size.unwrap_or(0)
-                                };
-                                if eff_total > 0 {
-                                    if let Some(raw_info) = runtime
-                                        .record_metadata_piece(piece, eff_total, data)
-                                        .await
-                                    {
-                                        match TorrentMetainfo::from_info_bytes(
-                                            &raw_info,
-                                            Some(runtime.info_hash),
-                                        ) {
-                                            Ok(meta) => {
-                                                runtime.install_metadata(meta).await;
-                                            }
-                                            Err(e) => {
-                                                warn!("Invalid Magnet metadata hash from {addr}: {e}");
-                                                runtime.reset_metadata_assembler().await;
-                                                requested_meta_pieces.clear();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            MetadataMessage::Request { piece } => {
-                                if let Some(remote_id) = remote_ut_metadata_id {
-                                    if runtime.no_upload_enabled() {
-                                        let rej = MetadataMessage::Reject { piece };
-                                        PeerMessage::Extended {
-                                            ext_id: remote_id,
-                                            payload: rej.encode(),
-                                        }
-                                        .write_to(&mut writer)
-                                        .await?;
-                                    } else if let Some((total, chunk)) =
-                                        runtime.get_metadata_piece(piece).await
-                                    {
-                                        let resp = MetadataMessage::Data {
-                                            piece,
-                                            total_size: total,
-                                            data: chunk,
-                                        };
-                                        PeerMessage::Extended {
-                                            ext_id: remote_id,
-                                            payload: resp.encode(),
-                                        }
-                                        .write_to(&mut writer)
-                                        .await?;
-                                    } else {
-                                        let rej = MetadataMessage::Reject { piece };
-                                        PeerMessage::Extended {
-                                            ext_id: remote_id,
-                                            payload: rej.encode(),
-                                        }
-                                        .write_to(&mut writer)
-                                        .await?;
-                                    }
-                                }
-                            }
-                            MetadataMessage::Reject { piece } => {
-                                requested_meta_pieces.remove(&piece);
-                            }
-                        }
-                    }
-                } else if ext_id == LOCAL_EXT_UT_PEX {
-                    if let Ok(new_peers) = decode_pex_added_peers(&payload) {
-                        runtime.add_discovered_peers(new_peers).await;
-                    }
+                Ok(Err(e)) => {
+                    release_all_in_flight(runtime, &mut st.in_flight).await;
+                    return Err(Box::new(e));
                 }
+                Err(TryRecvError::Disconnected) => {
+                    release_all_in_flight(runtime, &mut st.in_flight).await;
+                    return Ok(());
+                }
+                Err(TryRecvError::Empty) => break,
             }
-            PeerMessage::Cancel { .. }
-            | PeerMessage::Port(_)
-            | PeerMessage::SuggestPiece(_)
-            | PeerMessage::AllowedFast(_) => {}
         }
     }
 
-    release_all_in_flight(runtime, &mut in_flight).await;
+    release_all_in_flight(runtime, &mut st.in_flight).await;
+    Ok(())
+}
+
+async fn handle_peer_message(
+    msg: PeerMessage,
+    addr: SocketAddr,
+    runtime: &Arc<TorrentRuntime>,
+    remote_hs: &Handshake,
+    writer: &mut DynPeerWriter,
+    st: &mut PeerLoopState,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match msg {
+        PeerMessage::KeepAlive => {}
+        PeerMessage::Choke => {
+            st.peer_choking = true;
+            release_all_in_flight(runtime, &mut st.in_flight).await;
+        }
+        PeerMessage::Unchoke => {
+            st.peer_choking = false;
+        }
+        PeerMessage::Interested => {
+            st.peer_interested = true;
+            // Stealth zero-upload mode: never unchoke leechers so we spend 0 B/s uploading.
+            if !runtime.no_upload_enabled() {
+                PeerMessage::Unchoke.write_to(writer).await?;
+            }
+        }
+        PeerMessage::NotInterested => {
+            st.peer_interested = false;
+        }
+        PeerMessage::Bitfield(bits) => {
+            if runtime.has_metadata().await {
+                runtime.peer_bitfield(addr, &bits).await;
+            } else {
+                st.buffered_bitfield = Some(bits);
+            }
+        }
+        PeerMessage::HaveAll => {
+            if runtime.has_metadata().await {
+                runtime.peer_have_all(addr).await;
+            } else {
+                st.buffered_have_all = true;
+            }
+        }
+        PeerMessage::HaveNone => {}
+        PeerMessage::Have(piece_idx) => {
+            if runtime.has_metadata().await {
+                runtime.peer_have(addr, piece_idx as usize).await;
+            } else {
+                st.buffered_haves.push(piece_idx);
+            }
+        }
+        PeerMessage::Piece {
+            index,
+            begin,
+            block,
+        } => {
+            st.last_block_progress = Instant::now();
+            st.stall_strikes = 0;
+            st.peer_downloaded_bytes += block.len() as u64;
+            let req = BlockRequest {
+                piece: index,
+                begin,
+                length: block.len() as u32,
+            };
+            st.in_flight.remove(&req);
+            runtime
+                .on_block_received(addr, index as usize, begin, &block)
+                .await;
+        }
+        PeerMessage::RejectRequest {
+            index,
+            begin,
+            length,
+        } => {
+            let req = BlockRequest {
+                piece: index,
+                begin,
+                length,
+            };
+            st.in_flight.remove(&req);
+            runtime.release_block_request(req).await;
+        }
+        PeerMessage::Request {
+            index,
+            begin,
+            length,
+        } => {
+            if runtime.no_upload_enabled() {
+                // Never upload piece blocks in stealth zero-upload mode.
+                if remote_hs.supports_fast() {
+                    PeerMessage::RejectRequest {
+                        index,
+                        begin,
+                        length,
+                    }
+                    .write_to(writer)
+                    .await?;
+                }
+            } else if st.peer_interested && length <= 64 * 1024 {
+                if let Some(block) = runtime
+                    .read_verified_slice(index as usize, begin, length)
+                    .await
+                {
+                    let len = block.len() as u64;
+                    PeerMessage::Piece {
+                        index,
+                        begin,
+                        block,
+                    }
+                    .write_to(writer)
+                    .await?;
+                    runtime.record_uploaded(addr, len).await;
+                }
+            }
+        }
+        PeerMessage::Extended { ext_id, payload } => {
+            if ext_id == 0 {
+                if let Ok(ext) = ExtendedHandshake::decode(&payload) {
+                    st.remote_ut_metadata_id = ext.ut_metadata_id;
+                    st.remote_metadata_size = ext.metadata_size;
+                    if let Some(client) = ext.client_version {
+                        runtime.set_peer_client(addr, client).await;
+                    }
+                    debug!(
+                        "Peer {addr} ext handshake: ut_metadata={:?}, meta_size={:?}",
+                        st.remote_ut_metadata_id, st.remote_metadata_size
+                    );
+                }
+            } else if ext_id == LOCAL_EXT_UT_METADATA {
+                if let Ok(meta_msg) = MetadataMessage::decode(&payload) {
+                    match meta_msg {
+                        MetadataMessage::Data {
+                            piece,
+                            total_size,
+                            data,
+                        } => {
+                            let eff_total = if total_size > 0 {
+                                total_size
+                            } else {
+                                st.remote_metadata_size.unwrap_or(0)
+                            };
+                            if eff_total > 0 {
+                                if let Some(raw_info) = runtime
+                                    .record_metadata_piece(piece, eff_total, data)
+                                    .await
+                                {
+                                    match TorrentMetainfo::from_info_bytes(
+                                        &raw_info,
+                                        Some(runtime.info_hash),
+                                    ) {
+                                        Ok(meta) => {
+                                            runtime.install_metadata(meta).await;
+                                        }
+                                        Err(e) => {
+                                            warn!("Invalid Magnet metadata hash from {addr}: {e}");
+                                            runtime.reset_metadata_assembler().await;
+                                            st.requested_meta_pieces.clear();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        MetadataMessage::Request { piece } => {
+                            if let Some(remote_id) = st.remote_ut_metadata_id {
+                                if runtime.no_upload_enabled() {
+                                    let rej = MetadataMessage::Reject { piece };
+                                    PeerMessage::Extended {
+                                        ext_id: remote_id,
+                                        payload: rej.encode(),
+                                    }
+                                    .write_to(writer)
+                                    .await?;
+                                } else if let Some((total, chunk)) =
+                                    runtime.get_metadata_piece(piece).await
+                                {
+                                    let resp = MetadataMessage::Data {
+                                        piece,
+                                        total_size: total,
+                                        data: chunk,
+                                    };
+                                    PeerMessage::Extended {
+                                        ext_id: remote_id,
+                                        payload: resp.encode(),
+                                    }
+                                    .write_to(writer)
+                                    .await?;
+                                } else {
+                                    let rej = MetadataMessage::Reject { piece };
+                                    PeerMessage::Extended {
+                                        ext_id: remote_id,
+                                        payload: rej.encode(),
+                                    }
+                                    .write_to(writer)
+                                    .await?;
+                                }
+                            }
+                        }
+                        MetadataMessage::Reject { piece } => {
+                            st.requested_meta_pieces.remove(&piece);
+                        }
+                    }
+                }
+            } else if ext_id == LOCAL_EXT_UT_PEX {
+                if let Ok(new_peers) = decode_pex_added_peers(&payload) {
+                    runtime.add_discovered_peers(new_peers).await;
+                }
+            }
+        }
+        PeerMessage::Cancel { .. }
+        | PeerMessage::Port(_)
+        | PeerMessage::SuggestPiece(_)
+        | PeerMessage::AllowedFast(_) => {}
+    }
     Ok(())
 }
 
