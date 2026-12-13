@@ -57,6 +57,13 @@ data class TrackerSource(
     val posterField: String = "poster"
 )
 
+enum class StreamSpeedTier(val label: String) {
+    INSTANT("⚡ Быстрый старт"),
+    OPTIMAL("HD Плавно"),
+    HEAVY("⚠️ Тяжёлый поток"),
+    LOW_SEEDS("⏳ Мало сидов")
+}
+
 data class TrackerSearchResult(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
@@ -82,6 +89,61 @@ data class TrackerSearchResult(
 
     val badges: List<String>
         get() = extractMediaBadges(title, quality, voice)
+
+    /** Estimated average video bitrate in Mbps (assuming ~105 min movie). */
+    val estimatedBitrateMbps: Double
+        get() = if (sizeBytes <= 0L) 0.0 else (sizeBytes * 8.0) / (6300.0 * 1_000_000.0)
+
+    val streamSpeedTier: StreamSpeedTier
+        get() {
+            val gb = sizeBytes / (1024.0 * 1024.0 * 1024.0)
+            return when {
+                seeders < 3 -> StreamSpeedTier.LOW_SEEDS
+                sizeBytes > 0L && gb <= 5.5 && seeders >= 8 -> StreamSpeedTier.INSTANT
+                sizeBytes > 0L && gb <= 12.0 && seeders >= 5 -> StreamSpeedTier.OPTIMAL
+                sizeBytes == 0L && seeders >= 10 -> StreamSpeedTier.OPTIMAL
+                else -> StreamSpeedTier.HEAVY
+            }
+        }
+
+    /**
+     * YouTube-style instant streamability score:
+     * Strongly favors high-seed 720p/1080p releases in the 700 MB – 5.5 GB sweet spot
+     * (~1–7 Mbps) that start in seconds without buffering, while keeping 4K/Remuxes accessible.
+     */
+    fun streamabilityScore(): Double {
+        var score = kotlin.math.ln((seeders.coerceAtLeast(0) + 1).toDouble()) * 48.0
+        if (seeders < 2) score -= 180.0
+        else if (seeders < 5) score -= 70.0
+        else if (seeders >= 25) score += 25.0
+
+        val gb = sizeBytes / (1024.0 * 1024.0 * 1024.0)
+        if (sizeBytes > 0L) {
+            score += when {
+                gb in 0.6..5.5 -> 125.0
+                gb in 5.5..10.5 -> 65.0
+                gb in 0.25..0.6 -> 45.0
+                gb in 10.5..18.0 -> -15.0
+                gb > 18.0 -> -110.0
+                else -> -25.0
+            }
+        }
+
+        val h = detectResolutionHeight(title, quality)
+        score += when (h) {
+            1080 -> 36.0
+            720 -> 28.0
+            1440 -> 14.0
+            2160 -> if (gb in 0.1..14.0) 12.0 else -35.0
+            480 -> 5.0
+            else -> 0.0
+        }
+
+        val upper = title.uppercase()
+        if (upper.contains("REMUX") || upper.contains("BDMV") || upper.contains("ISO")) score -= 65.0
+        if (upper.contains("WEB-DL") || upper.contains("WEBDL") || upper.contains("BDRIP") || upper.contains("HEVC")) score += 18.0
+        return score
+    }
 }
 
 data class TrackerSourceStatus(
@@ -119,7 +181,8 @@ data class CinemaPlaybackRequest(
     val startIndex: Int = 0,
     val qualityVariants: List<CinemaQualityVariant> = emptyList(),
     val activeQualityId: String? = null,
-    val initialSeekMs: Long = 0L
+    val initialSeekMs: Long = 0L,
+    val relatedResults: List<TrackerSearchResult> = emptyList()
 )
 
 object MagnetBooster {
@@ -186,6 +249,9 @@ fun qualityLabelForHeight(height: Int, badges: List<String> = emptyList()): Stri
     return "$base$extra"
 }
 
+fun pickFastestStreamable(results: List<TrackerSearchResult>): TrackerSearchResult? =
+    results.maxByOrNull { it.streamabilityScore() }
+
 fun buildQualityVariants(
     selected: TrackerSearchResult,
     allResults: List<TrackerSearchResult>
@@ -193,22 +259,22 @@ fun buildQualityVariants(
     val pool = (listOf(selected) + allResults).distinctBy { it.id }
     val selectedHeight = detectResolutionHeight(selected.title, selected.quality)
 
-    // Pick the selected item + best-seeded candidate per distinct resolution tier (plus lighter fast option)
+    // Pick the selected item + most streamable candidate per distinct resolution tier
     val byBucket = linkedMapOf<Int, TrackerSearchResult>()
     byBucket[selectedHeight] = selected
 
-    for (res in pool.sortedByDescending { it.seeders }) {
+    for (res in pool.sortedByDescending { it.streamabilityScore() }) {
         val h = detectResolutionHeight(res.title, res.quality)
         if (!byBucket.containsKey(h)) {
             byBucket[h] = res
         }
     }
 
-    // Also include a noticeably lighter (<6 GB) high-seed alternative if selected is huge (>12 GB)
+    // Always include a lightweight fast-start (<5.5 GB) high-seed alternative if selected is heavy (>7 GB)
     val extras = mutableListOf<TrackerSearchResult>()
-    if (selected.sizeBytes > 12L * 1024 * 1024 * 1024) {
-        pool.filter { it.id != selected.id && it.sizeBytes in (400L * 1024 * 1024)..(6L * 1024 * 1024 * 1024) }
-            .maxByOrNull { it.seeders }
+    if (selected.sizeBytes > 7L * 1024 * 1024 * 1024) {
+        pool.filter { it.id != selected.id && it.sizeBytes in (350L * 1024 * 1024)..(5_500_000_000L) }
+            .maxByOrNull { it.streamabilityScore() }
             ?.let { light ->
                 if (byBucket.values.none { it.id == light.id }) extras.add(light)
             }
@@ -219,9 +285,14 @@ fun buildQualityVariants(
         .map { r ->
             val h = detectResolutionHeight(r.title, r.quality)
             val b = r.badges
+            val label = if (extras.any { it.id == r.id }) {
+                "⚡ ${qualityLabelForHeight(h, b)}"
+            } else {
+                qualityLabelForHeight(h, b)
+            }
             CinemaQualityVariant(
                 id = r.id,
-                qualityLabel = qualityLabelForHeight(h, b),
+                qualityLabel = label,
                 resolutionHeight = h,
                 title = r.title,
                 magnetUri = r.magnetUri,

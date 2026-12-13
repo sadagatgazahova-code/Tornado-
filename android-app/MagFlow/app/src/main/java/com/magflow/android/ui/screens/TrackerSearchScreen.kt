@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Code
@@ -67,6 +70,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,6 +78,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -84,6 +89,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.magflow.android.model.StreamSpeedTier
 import com.magflow.android.model.TrackerJsonParser
 import com.magflow.android.model.TrackerPresets
 import com.magflow.android.model.TrackerSearchResult
@@ -91,8 +97,27 @@ import com.magflow.android.model.TrackerSource
 import com.magflow.android.ui.theme.CinemaPalette
 import com.magflow.android.viewmodel.MagFlowUiState
 import com.magflow.android.viewmodel.TorrentViewModel
+import kotlin.math.abs
 
+private val YouTubeAccentRed = Color(0xFFFF0033)
 private val SampleMovieQueries = listOf("Интерстеллар", "Дюна", "Матрица", "Оппенгеймер")
+
+private data class CinemaFeedCategory(
+    val label: String,
+    val query: String
+)
+
+private val YouTubeCinemaCategories = listOf(
+    CinemaFeedCategory("В тренде", "2025 1080p"),
+    CinemaFeedCategory("Новинки", "2024 WEB-DL"),
+    CinemaFeedCategory("Боевики", "Боевик 1080p"),
+    CinemaFeedCategory("Фантастика", "Фантастика 1080p"),
+    CinemaFeedCategory("Комедии", "Комедия 1080p"),
+    CinemaFeedCategory("Аниме", "Аниме 1080p"),
+    CinemaFeedCategory("Сериалы", "Сезон 1080p"),
+    CinemaFeedCategory("Мультфильмы", "Мультфильм 1080p"),
+    CinemaFeedCategory("4K UHD", "2160p HDR")
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -104,14 +129,24 @@ fun TrackerSearchScreen(
     val keyboard = LocalSoftwareKeyboardController.current
 
     var query by remember { mutableStateOf(state.lastSearchQuery) }
-    var qualityFilter by remember { mutableStateOf("Все") }
-    var sortBy by remember { mutableStateOf("Сиды") }
+    var activeCategory by remember { mutableStateOf("В тренде") }
+    var qualityFilter by remember { mutableStateOf("Быстрый") }
+    var sortBy by remember { mutableStateOf("Быстрый старт") }
     var showSortMenu by remember { mutableStateOf(false) }
     var showJsonSheet by remember { mutableStateOf(false) }
     var showSourcesSheet by remember { mutableStateOf(false) }
     var showErrorsDialog by remember { mutableStateOf(false) }
 
     val enabledCount = state.trackerSources.count { it.enabled }
+
+    // Auto-populate YouTube-style Home Feed on first open so users immediately see fast streamable movies
+    LaunchedEffect(enabledCount) {
+        if (state.searchResults.isEmpty() && state.lastSearchQuery.isBlank() && !state.isSearchingTrackers && enabledCount > 0) {
+            activeCategory = YouTubeCinemaCategories.first().label
+            viewModel.searchTrackers(YouTubeCinemaCategories.first().query)
+        }
+    }
+
     val failedStatuses = remember(state.searchSourceStatuses) {
         state.searchSourceStatuses.filter { it.error != null }
     }
@@ -121,6 +156,12 @@ fun TrackerSearchScreen(
 
     val filteredResults = remember(state.searchResults, qualityFilter, sortBy) {
         val base = when (qualityFilter) {
+            "Быстрый" -> {
+                val fast = state.searchResults.filter {
+                    it.streamSpeedTier == StreamSpeedTier.INSTANT || it.streamSpeedTier == StreamSpeedTier.OPTIMAL
+                }
+                fast.ifEmpty { state.searchResults }
+            }
             "4K" -> state.searchResults.filter { r ->
                 r.badges.any { it == "4K" || it == "8K" } || r.title.contains("2160", true)
             }
@@ -145,16 +186,23 @@ fun TrackerSearchScreen(
             else -> state.searchResults
         }
         when (sortBy) {
+            "Быстрый старт" -> base.sortedByDescending { it.streamabilityScore() }
             "Размер ↓" -> base.sortedByDescending { it.sizeBytes }
             "Размер ↑" -> base.sortedBy { if (it.sizeBytes == 0L) Long.MAX_VALUE else it.sizeBytes }
             else -> base.sortedByDescending { it.seeders }
         }
     }
 
-    fun triggerSearch(text: String) {
+    fun triggerSearch(text: String, fromCategory: String? = null) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        query = clean
+        if (fromCategory != null) {
+            activeCategory = fromCategory
+            query = ""
+        } else {
+            activeCategory = ""
+            query = clean
+        }
         keyboard?.hide()
         viewModel.searchTrackers(clean)
     }
@@ -169,22 +217,42 @@ fun TrackerSearchScreen(
                     actionIconContentColor = CinemaPalette.TextSecondary
                 ),
                 title = {
-                    Column {
-                        Text(
-                            text = "Кино и Трекеры",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = CinemaPalette.TextPrimary,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "Активно трекеров: $enabledCount из ${state.trackerSources.size}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = CinemaPalette.TextSecondary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 32.dp, height = 23.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(YouTubeAccentRed),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "КиноTube",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = CinemaPalette.TextPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Онлайн-поток • $enabledCount трек.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CinemaPalette.TextSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 },
                 actions = {
@@ -313,6 +381,40 @@ fun TrackerSearchScreen(
                 )
             }
 
+            // 1.5 YouTube Home Feed Category Chips (1-tap live movie discovery)
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    YouTubeCinemaCategories.forEach { cat ->
+                        val selected = activeCategory == cat.label
+                        Surface(
+                            onClick = { triggerSearch(cat.query, fromCategory = cat.label) },
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (selected) Color.White else CinemaPalette.SurfaceElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) Color.White else CinemaPalette.Border
+                            )
+                        ) {
+                            Text(
+                                text = cat.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (selected) Color(0xFF0A0C10) else CinemaPalette.TextPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             // 2. Single-Row Quality Filters + Compact Sort Dropdown (zero right-edge clipping)
             item {
                 Row(
@@ -327,15 +429,15 @@ fun TrackerSearchScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        listOf("Все", "4K", "1440p", "1080p", "720p", "480p", "HDR", "HEVC").forEach { tag ->
+                        listOf("Быстрый", "Все", "1080p", "720p", "4K", "1440p", "480p", "HDR", "HEVC").forEach { tag ->
                             val selected = qualityFilter == tag
                             Surface(
                                 onClick = { qualityFilter = tag },
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) CinemaPalette.AccentBlue else CinemaPalette.Surface,
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (selected) YouTubeAccentRed else CinemaPalette.Surface,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (selected) CinemaPalette.AccentBlue else CinemaPalette.Border
+                                    if (selected) YouTubeAccentRed else CinemaPalette.Border
                                 )
                             ) {
                                 Text(
@@ -345,7 +447,7 @@ fun TrackerSearchScreen(
                                     color = if (selected) Color.White else CinemaPalette.TextSecondary,
                                     maxLines = 1,
                                     softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
                                 )
                             }
                         }
@@ -354,16 +456,16 @@ fun TrackerSearchScreen(
                     Box {
                         Surface(
                             onClick = { showSortMenu = true },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(9.dp),
                             color = CinemaPalette.SurfaceElevated,
                             border = BorderStroke(1.dp, CinemaPalette.Border)
                         ) {
                             Row(
-                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = sortBy,
+                                    text = if (sortBy == "Быстрый старт") "Быстро" else sortBy,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = CinemaPalette.TextPrimary,
                                     maxLines = 1,
@@ -383,12 +485,12 @@ fun TrackerSearchScreen(
                             onDismissRequest = { showSortMenu = false },
                             containerColor = CinemaPalette.SurfaceElevated
                         ) {
-                            listOf("Сиды", "Размер ↓", "Размер ↑").forEach { mode ->
+                            listOf("Быстрый старт", "Сиды", "Размер ↑", "Размер ↓").forEach { mode ->
                                 DropdownMenuItem(
                                     text = {
                                         Text(
                                             text = mode,
-                                            color = if (sortBy == mode) CinemaPalette.AccentBlue else CinemaPalette.TextPrimary,
+                                            color = if (sortBy == mode) YouTubeAccentRed else CinemaPalette.TextPrimary,
                                             fontWeight = if (sortBy == mode) FontWeight.SemiBold else FontWeight.Normal,
                                             maxLines = 1,
                                             softWrap = false
@@ -907,170 +1009,266 @@ private fun TrackerResultCard(
     onWatchNow: () -> Unit,
     onAddOnly: () -> Unit
 ) {
+    val speedTier = item.streamSpeedTier
+    val tierColor = when (speedTier) {
+        StreamSpeedTier.INSTANT -> CinemaPalette.AccentEmerald
+        StreamSpeedTier.OPTIMAL -> CinemaPalette.AccentBlue
+        StreamSpeedTier.HEAVY -> CinemaPalette.AccentAmber
+        StreamSpeedTier.LOW_SEEDS -> CinemaPalette.TextSecondary
+    }
+    val primaryRes = item.badges.firstOrNull { it in setOf("8K", "4K", "1440p", "1080p", "720p", "480p", "360p") } ?: "HD"
+    val bitrateText = if (item.estimatedBitrateMbps >= 0.4) {
+        "~%.1f Мбит/с".format(item.estimatedBitrateMbps)
+    } else ""
+
+    // Deterministic atmospheric cinema palette per movie title for the 16:9 YouTube thumbnail
+    val paletteIndex = abs(item.title.hashCode()) % 5
+    val thumbColors = when (paletteIndex) {
+        0 -> listOf(Color(0xFF1A1F2E), Color(0xFF2B1321), Color(0xFF0E1118))
+        1 -> listOf(Color(0xFF122334), Color(0xFF161D2E), Color(0xFF0C1018))
+        2 -> listOf(Color(0xFF23182E), Color(0xFF161926), Color(0xFF0C0F16))
+        3 -> listOf(Color(0xFF132620), Color(0xFF131B26), Color(0xFF0B0E14))
+        else -> listOf(Color(0xFF281D14), Color(0xFF191622), Color(0xFF0C0E14))
+    }
+
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = CinemaPalette.Surface),
-        border = BorderStroke(1.dp, CinemaPalette.Border)
+        border = BorderStroke(1.dp, CinemaPalette.Border),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            // Tracker & Quality Tags Row
-            Row(
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // 16:9 YouTube-style Interactive Cinema Thumbnail (1 tap opens Watch Page)
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .aspectRatio(16f / 9f)
+                    .background(Brush.linearGradient(thumbColors))
+                    .clickable(onClick = onWatchNow)
             ) {
+                // Subtle cinematic vignette & play button
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Black.copy(alpha = 0.15f), Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                            )
+                        )
+                )
+
+                // Top-left Speed Tier Pill (Instant Start vs Heavy Stream)
                 Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = CinemaPalette.AccentBlue.copy(alpha = 0.16f)
+                    shape = RoundedCornerShape(7.dp),
+                    color = Color.Black.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, tierColor.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (speedTier == StreamSpeedTier.INSTANT) {
+                            Icon(
+                                Icons.Rounded.Bolt,
+                                contentDescription = null,
+                                tint = CinemaPalette.AccentEmerald,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                        Text(
+                            text = if (bitrateText.isNotEmpty()) "${speedTier.label} • $bitrateText" else speedTier.label,
+                            color = tierColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                // Top-right Resolution Pill
+                Surface(
+                    shape = RoundedCornerShape(7.dp),
+                    color = if (primaryRes == "4K" || primaryRes == "8K") CinemaPalette.AccentAmber.copy(alpha = 0.9f)
+                    else Color.Black.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
                 ) {
                     Text(
-                        text = item.trackerName,
-                        color = CinemaPalette.AccentBlue,
+                        text = primaryRes,
+                        color = if (primaryRes == "4K" || primaryRes == "8K") Color.Black else Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+
+                // Center YouTube Play Button
+                Surface(
+                    shape = CircleShape,
+                    color = YouTubeAccentRed.copy(alpha = 0.92f),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(54.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Rounded.PlayArrow,
+                            contentDescription = "Смотреть",
+                            tint = Color.White,
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+                }
+
+                // Bottom-left extra badges (HDR, HEVC, Дубляж)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    item.badges.filterNot { it == primaryRes }.take(3).forEach { b ->
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = Color.Black.copy(alpha = 0.68f)
+                        ) {
+                            Text(
+                                text = b,
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Bottom-right YouTube Duration/Size Stamp
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color.Black.copy(alpha = 0.82f),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = item.formattedSize,
+                        color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         softWrap = false,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                     )
                 }
-
-                item.badges.take(4).forEach { badge ->
-                    val badgeColor = when (badge) {
-                        "4K", "DV", "HDR" -> CinemaPalette.AccentAmber
-                        "1080p", "HEVC" -> CinemaPalette.AccentPurple
-                        else -> CinemaPalette.TextSecondary
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = badgeColor.copy(alpha = 0.14f)
-                    ) {
-                        Text(
-                            text = badge,
-                            color = badgeColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                        )
-                    }
-                }
             }
 
-            Text(
-                text = item.title,
-                style = MaterialTheme.typography.titleSmall,
-                color = CinemaPalette.TextPrimary,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            // Size & Seeders row
+            // YouTube Video Meta Row (Channel Avatar + Title + Seeders/Tracker + Relay Action)
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onWatchNow)
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = item.formattedSize,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = CinemaPalette.TextPrimary
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                // Tracker Channel Avatar
+                Surface(
+                    shape = CircleShape,
+                    color = CinemaPalette.SurfaceElevated,
+                    border = BorderStroke(1.dp, CinemaPalette.Border),
+                    modifier = Modifier.size(38.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Rounded.ArrowUpward,
-                            contentDescription = null,
-                            tint = CinemaPalette.AccentEmerald,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(Modifier.width(2.dp))
+                    Box(contentAlignment = Alignment.Center) {
                         Text(
-                            text = "${item.seeders}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = CinemaPalette.AccentEmerald,
-                            fontWeight = FontWeight.Bold,
+                            text = item.trackerName.take(2).uppercase(),
+                            color = CinemaPalette.AccentBlue,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
                             maxLines = 1,
                             softWrap = false
                         )
                     }
-                    if (item.leechers > 0) {
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = CinemaPalette.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Text(
-                            text = "Пиры: ${item.leechers}",
+                            text = item.trackerName,
                             style = MaterialTheme.typography.labelSmall,
                             color = CinemaPalette.TextSecondary,
                             maxLines = 1,
                             softWrap = false
                         )
+                        Text("•", color = CinemaPalette.TextSecondary, fontSize = 11.sp)
+                        Icon(
+                            Icons.Rounded.ArrowUpward,
+                            contentDescription = null,
+                            tint = CinemaPalette.AccentEmerald,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "${item.seeders} сид.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CinemaPalette.AccentEmerald,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        if (item.leechers > 0) {
+                            Text(
+                                text = "• ${item.leechers} пир.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CinemaPalette.TextSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
-            }
 
-            // Watch Cinema / Add to Relay Actions — crisp equal height, single line
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onWatchNow,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = CinemaPalette.AccentBlue,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    modifier = Modifier
-                        .weight(1.25f)
-                        .height(42.dp)
-                ) {
-                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "Смотреть",
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                OutlinedButton(
+                // Compact "Add to Relay" icon button (doesn't clutter the YouTube look)
+                Surface(
                     onClick = onAddOnly,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = CinemaPalette.SurfaceElevated,
                     border = BorderStroke(1.dp, CinemaPalette.Border),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = CinemaPalette.SurfaceElevated,
-                        contentColor = CinemaPalette.TextPrimary
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp)
+                    modifier = Modifier.size(36.dp)
                 ) {
-                    Icon(
-                        Icons.Rounded.Download,
-                        contentDescription = null,
-                        tint = CinemaPalette.TextSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "В релей",
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Rounded.Download,
+                            contentDescription = "В релей",
+                            tint = CinemaPalette.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }

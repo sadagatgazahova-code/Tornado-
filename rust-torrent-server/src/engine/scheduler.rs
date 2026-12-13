@@ -13,6 +13,7 @@ pub struct BlockRequest {
 
 #[derive(Debug, Clone, Copy)]
 pub struct StreamWindow {
+    pub head_piece: usize,
     pub current_piece: usize,
     pub end_piece: usize,
     pub tail_hint_piece: Option<usize>,
@@ -132,10 +133,12 @@ impl PieceScheduler {
         tail_hint_piece: Option<usize>,
     ) {
         let max_idx = self.meta.pieces.len().saturating_sub(1);
+        let clamped_start = start_piece.min(max_idx);
         self.stream_windows.insert(
             stream_id,
             StreamWindow {
-                current_piece: start_piece.min(max_idx),
+                head_piece: clamped_start,
+                current_piece: clamped_start,
                 end_piece: end_piece.min(max_idx),
                 tail_hint_piece: tail_hint_piece.map(|p| p.min(max_idx)),
             },
@@ -186,12 +189,15 @@ impl PieceScheduler {
     }
 
     /// Returns the set of piece indices currently protected by active HTTP streams or prewarm
-    /// (current piece + lookahead window), preventing premature RAM cache eviction.
+    /// (head piece + short rewind cushion + current cursor + lookahead window + tail moov/cues),
+    /// preventing premature RAM cache eviction during seeks and -10s rewinds.
     pub fn protected_pieces(&self) -> HashSet<usize> {
         let mut set = HashSet::new();
         for w in self.stream_windows.values() {
+            set.insert(w.head_piece);
+            let rewind_start = w.current_piece.saturating_sub(2).max(w.head_piece);
             let lookahead_end = (w.current_piece + self.lookahead_pieces).min(w.end_piece);
-            for p in w.current_piece..=lookahead_end {
+            for p in rewind_start..=lookahead_end {
                 set.insert(p);
             }
             if let Some(tail) = w.tail_hint_piece {
@@ -394,6 +400,17 @@ impl PieceScheduler {
 
     /// Picks up to `max_requests` 16 KiB block requests for an unchoked peer,
     /// strictly prioritizing active HTTP stream cursors first!
+    ///
+    /// Uses a 2-pass strategy to maximize aggregate swarm throughput:
+    /// - Pass 1 (Zero-Duplicate Parallel Spread): assigns ONLY blocks not currently in-flight on
+    ///   other peers (or whose in-flight request timed out: 800ms on the immediate playback cursor
+    ///   piece, 1.8s on other urgent pieces, 2.5s on lookahead pieces). This lets 10+ peers
+    ///   download different 16 KiB blocks of the SAME 4–8 MiB piece simultaneously instead of
+    ///   duplicating blocks 0..127!
+    /// - Pass 2 (Capped Endgame Straggler Recovery): ONLY when Pass 1 could not fill `max_requests`
+    ///   (meaning every missing block across the priority window is already in-flight), duplicates
+    ///   up to 16 oldest in-flight blocks of the top 2 urgent pieces so a single slow peer can
+    ///   never stall playback start or seeks.
     pub fn next_requests_for_peer(
         &mut self,
         peer: &SocketAddr,
@@ -405,23 +422,33 @@ impl PieceScheduler {
         };
 
         let priority_list = self.build_priority_piece_list(peer_has);
-        if priority_list.is_empty() {
+        if priority_list.is_empty() || max_requests == 0 {
             return Vec::new();
         }
 
         let now = Instant::now();
-        let stale_timeout = Duration::from_secs(2);
-        let urgent_stale_timeout = Duration::from_secs(1);
-        // Use aggressive endgame duplication for the first 3 urgent pieces (cursor, cursor+1, tail/moov)
-        // so slow peers can never stall 4K playback starts or seeks!
+        let cursor_stale_timeout = Duration::from_millis(800);
+        let urgent_stale_timeout = Duration::from_millis(1800);
+        let normal_stale_timeout = Duration::from_millis(2500);
+        let cursor_piece = priority_list[0];
         let urgent_set: HashSet<usize> = priority_list.iter().take(3).copied().collect();
-        let mut requests = Vec::with_capacity(max_requests);
 
-        for piece_idx in priority_list {
+        let mut requests = Vec::with_capacity(max_requests);
+        let mut picked_now = HashSet::with_capacity(max_requests);
+
+        // Pass 1: Parallel spread — only request unassigned or stale blocks across all priority pieces
+        for &piece_idx in &priority_list {
             if requests.len() >= max_requests {
                 break;
             }
-            let is_urgent = urgent_set.contains(&piece_idx);
+            let block_timeout = if piece_idx == cursor_piece {
+                cursor_stale_timeout
+            } else if urgent_set.contains(&piece_idx) {
+                urgent_stale_timeout
+            } else {
+                normal_stale_timeout
+            };
+
             let piece_size = self.meta.piece_size(piece_idx);
             let buf = self
                 .active_pieces
@@ -441,23 +468,58 @@ impl PieceScheduler {
                     begin,
                     length,
                 };
-                if already_in_flight_on_peer.contains(&req) {
+                if already_in_flight_on_peer.contains(&req) || picked_now.contains(&req) {
                     continue;
                 }
-                let block_timeout = if is_urgent {
-                    urgent_stale_timeout
-                } else {
-                    stale_timeout
-                };
                 let recently_requested = buf
                     .in_flight
                     .get(&begin)
                     .map(|t| now.duration_since(*t) < block_timeout)
                     .unwrap_or(false);
-                if recently_requested && !is_urgent {
+                if recently_requested {
                     continue;
                 }
                 buf.in_flight.insert(begin, now);
+                picked_now.insert(req);
+                requests.push(req);
+            }
+        }
+
+        // Pass 2: Capped Endgame — only if every missing block in the priority window is already
+        // in-flight elsewhere, duplicate up to 16 oldest stragglers on the top 2 urgent pieces.
+        if requests.len() < max_requests {
+            let endgame_budget = (max_requests - requests.len()).min(16);
+            let mut stragglers: Vec<(Duration, usize, BlockRequest)> = Vec::new();
+            for &piece_idx in priority_list.iter().take(2) {
+                let Some(buf) = self.active_pieces.get(&piece_idx) else {
+                    continue;
+                };
+                for b_idx in 0..buf.block_count {
+                    if buf.received_blocks[b_idx] {
+                        continue;
+                    }
+                    let (begin, length) = buf.block_bounds(b_idx);
+                    let req = BlockRequest {
+                        piece: piece_idx as u32,
+                        begin,
+                        length,
+                    };
+                    if already_in_flight_on_peer.contains(&req) || picked_now.contains(&req) {
+                        continue;
+                    }
+                    if let Some(&sent_at) = buf.in_flight.get(&begin) {
+                        let age = now.duration_since(sent_at);
+                        stragglers.push((age, piece_idx, req));
+                    }
+                }
+            }
+            // Race the oldest in-flight blocks first (highest stall risk)
+            stragglers.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_age, piece_idx, req) in stragglers.into_iter().take(endgame_budget) {
+                if let Some(buf) = self.active_pieces.get_mut(&piece_idx) {
+                    buf.in_flight.insert(req.begin, now);
+                }
+                picked_now.insert(req);
                 requests.push(req);
             }
         }
@@ -653,5 +715,32 @@ mod tests {
         assert!(sched.needs_any_piece());
         let reqs = sched.next_requests_for_peer(&peer, &HashSet::new(), 3);
         assert_eq!(reqs.iter().map(|r| r.piece).collect::<Vec<_>>(), vec![0, 1, 15]);
+    }
+
+    #[test]
+    fn parallel_peers_split_blocks_instead_of_duplicating_urgent_piece() {
+        // 2 pieces of 256 KiB (16 blocks each)
+        let piece_len = 256 * 1024;
+        let data = vec![0x33u8; 2 * piece_len];
+        let (raw, hash) = build_single_file_info_bytes("big_movie.mkv", &data, piece_len as u32);
+        let meta = TorrentMetainfo::from_info_bytes(&raw, Some(hash)).unwrap();
+        let peer_a: SocketAddr = "10.0.0.10:6881".parse().unwrap();
+        let peer_b: SocketAddr = "10.0.0.11:6881".parse().unwrap();
+
+        let mut sched = PieceScheduler::new(meta, true, true, None, 4 * 1024 * 1024);
+        sched.set_peer_have_all(peer_a);
+        sched.set_peer_have_all(peer_b);
+        sched.register_stream(1, 0, 1, Some(1));
+
+        // Peer A takes first 8 blocks of Piece 0; Peer B MUST take blocks 8..15 (zero overlap!)
+        let reqs_a = sched.next_requests_for_peer(&peer_a, &HashSet::new(), 8);
+        let reqs_b = sched.next_requests_for_peer(&peer_b, &HashSet::new(), 8);
+        assert_eq!(reqs_a.len(), 8);
+        assert_eq!(reqs_b.len(), 8);
+        assert!(reqs_a.iter().all(|r| r.piece == 0));
+        assert!(reqs_b.iter().all(|r| r.piece == 0));
+        let set_a: HashSet<BlockRequest> = reqs_a.into_iter().collect();
+        let set_b: HashSet<BlockRequest> = reqs_b.into_iter().collect();
+        assert!(set_a.is_disjoint(&set_b), "peers must split blocks of urgent piece in parallel");
     }
 }

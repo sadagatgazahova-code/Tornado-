@@ -711,7 +711,10 @@ impl TorrentRuntime {
             if start + 1 <= end {
                 pieces.push(start + 1);
             }
-            if end > start + 1 {
+            if start + 2 <= end {
+                pieces.push(start + 2);
+            }
+            if end > start + 2 {
                 pieces.push(end);
             }
             let count = pieces.len();
@@ -759,17 +762,25 @@ impl TorrentRuntime {
                     return Err("Torrent metadata not ready yet".to_string());
                 };
 
-                // Immediately free the previous streamed piece from RAM if no other stream needs it
+                // Keep recently streamed pieces hot in RAM for instant seeks & -10s rewinds
+                // until the RAM cache reaches 75% capacity, then proactively free old pieces.
                 if let Some(prev) = prev_piece_to_release {
                     if prev != piece_idx {
-                        let freed = guard
+                        let should_trim = guard
                             .cache
-                            .as_mut()
-                            .map(|c| c.release_if_unprotected(prev, &protected))
+                            .as_ref()
+                            .map(|c| c.used_bytes() > (c.max_bytes() * 3) / 4)
                             .unwrap_or(false);
-                        if freed {
-                            if let Some(sched) = guard.scheduler.as_mut() {
-                                sched.mark_pieces_evicted(&[prev]);
+                        if should_trim {
+                            let freed = guard
+                                .cache
+                                .as_mut()
+                                .map(|c| c.release_if_unprotected(prev, &protected))
+                                .unwrap_or(false);
+                            if freed {
+                                if let Some(sched) = guard.scheduler.as_mut() {
+                                    sched.mark_pieces_evicted(&[prev]);
+                                }
                             }
                         }
                     }
@@ -1337,7 +1348,7 @@ impl TorrentManager {
                         downloaded: disc_rt.total_downloaded_counter.load(Ordering::Relaxed),
                         left: 1,
                         event: AnnounceEvent::Started,
-                        numwant: 80,
+                        numwant: 200,
                     };
 
                     for url in trackers {
@@ -1392,7 +1403,7 @@ impl TorrentManager {
                     }
                 }
                 let active_peers = disc_rt.inner.read().await.connected_peers.len();
-                let wait_secs = if active_peers < 5 { 15 } else { 30 };
+                let wait_secs = if active_peers < 8 { 10 } else { 30 };
                 tokio::select! {
                     _ = disc_rt.reannounce_notify.notified() => {},
                     _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {},
@@ -1421,7 +1432,7 @@ impl TorrentManager {
                                 !g.connected_peers.contains_key(addr)
                                     && attempted
                                         .get(addr)
-                                        .map(|t| now.duration_since(*t) > Duration::from_secs(12))
+                                        .map(|t| now.duration_since(*t) > Duration::from_secs(10))
                                         .unwrap_or(true)
                             })
                             .collect();
@@ -1429,7 +1440,7 @@ impl TorrentManager {
                     };
 
                     let slots = max_peers.saturating_sub(active_count);
-                    for addr in candidates.into_iter().take(slots.min(32)) {
+                    for addr in candidates.into_iter().take(slots.min(48)) {
                         attempted.insert(addr, Instant::now());
                         let rt_p = runtime.clone();
                         tokio::spawn(async move {

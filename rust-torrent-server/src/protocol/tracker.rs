@@ -3,10 +3,25 @@ use crate::protocol::magnet::InfoHash;
 use crate::protocol::wire::{parse_compact_peers_v4, parse_compact_peers_v6};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::OnceLock;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::net::{lookup_host, UdpSocket};
 use tokio::time::timeout;
+
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn http_tracker_client() -> &'static reqwest::Client {
+    SHARED_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(8)
+            .user_agent("MagFlow/1.0")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
 
 const UDP_PROTOCOL_ID: u64 = 0x417_2710_1980;
 const UDP_ACTION_CONNECT: u32 = 0;
@@ -116,12 +131,7 @@ async fn announce_http(
         url.push_str(ev);
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent("MagFlow/1.0")
-        .build()?;
-
-    let resp = client.get(&url).send().await?;
+    let resp = http_tracker_client().get(&url).send().await?;
     let body = resp.bytes().await?;
     parse_http_tracker_response(&body)
 }
@@ -194,7 +204,7 @@ async fn announce_udp(
         return Err(TrackerError::InvalidUrl(tracker_url.to_string()));
     }
 
-    let target = timeout(Duration::from_secs(5), lookup_host(host_port))
+    let target = timeout(Duration::from_secs(3), lookup_host(host_port))
         .await
         .map_err(|_| TrackerError::Timeout)??
         .find(|addr| addr.is_ipv4())
@@ -209,7 +219,7 @@ async fn announce_udp(
     socket.send(&connect_pkt).await?;
 
     let mut connect_resp = [0u8; 16];
-    let n = timeout(Duration::from_secs(6), socket.recv(&mut connect_resp))
+    let n = timeout(Duration::from_secs(3), socket.recv(&mut connect_resp))
         .await
         .map_err(|_| TrackerError::Timeout)??;
     if n < 16 {
@@ -229,7 +239,7 @@ async fn announce_udp(
     socket.send(&announce_pkt).await?;
 
     let mut buf = vec![0u8; 4096];
-    let n = timeout(Duration::from_secs(6), socket.recv(&mut buf))
+    let n = timeout(Duration::from_secs(3), socket.recv(&mut buf))
         .await
         .map_err(|_| TrackerError::Timeout)??;
     parse_udp_announce_response(&buf[..n], announce_tx)

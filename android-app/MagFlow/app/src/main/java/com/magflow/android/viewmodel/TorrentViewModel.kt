@@ -680,7 +680,8 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
         clickedFileIndex: Int,
         qualityVariants: List<CinemaQualityVariant> = emptyList(),
         activeQualityId: String? = null,
-        initialSeekMs: Long = 0L
+        initialSeekMs: Long = 0L,
+        relatedResults: List<TrackerSearchResult> = emptyList()
     ) {
         val client = currentApiClient() ?: return
         val mediaFiles = files.filter { it.isMedia || isVideoFileName(it.name) }
@@ -709,7 +710,8 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
                     startIndex = startIdx,
                     qualityVariants = qualityVariants,
                     activeQualityId = activeQualityId,
-                    initialSeekMs = initialSeekMs
+                    initialSeekMs = initialSeekMs,
+                    relatedResults = relatedResults
                 )
             )
         }
@@ -742,24 +744,33 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
         result: TrackerSearchResult,
         resumePositionMs: Long = 0L
     ) {
-        val variants = buildQualityVariants(result, _uiState.value.searchResults)
+        val allResults = _uiState.value.searchResults
+        val variants = buildQualityVariants(result, allResults)
+        val related = allResults
+            .filter { it.id != result.id }
+            .sortedByDescending { it.streamabilityScore() }
+            .take(16)
         launchMagnetInCinema(
             magnetUri = result.magnetUri,
             displayTitle = result.title,
             qualityVariants = variants,
             activeQualityId = result.id,
-            resumePositionMs = resumePositionMs
+            resumePositionMs = resumePositionMs,
+            relatedResults = related
         )
     }
 
     fun switchQualityVariant(variant: CinemaQualityVariant, currentPositionMs: Long) {
-        val currentVariants = _uiState.value.activeCinemaRequest?.qualityVariants.orEmpty()
+        val currentReq = _uiState.value.activeCinemaRequest
+        val currentVariants = currentReq?.qualityVariants.orEmpty()
+        val currentRelated = currentReq?.relatedResults.orEmpty()
         launchMagnetInCinema(
             magnetUri = variant.magnetUri,
             displayTitle = "${variant.qualityLabel} • ${variant.title}",
             qualityVariants = currentVariants,
             activeQualityId = variant.id,
-            resumePositionMs = currentPositionMs
+            resumePositionMs = currentPositionMs,
+            relatedResults = currentRelated
         )
     }
 
@@ -768,7 +779,8 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
         displayTitle: String,
         qualityVariants: List<CinemaQualityVariant>,
         activeQualityId: String?,
-        resumePositionMs: Long
+        resumePositionMs: Long,
+        relatedResults: List<TrackerSearchResult> = emptyList()
     ) {
         viewModelScope.launch {
             val client = currentApiClient()
@@ -820,7 +832,8 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
                         clickedFileIndex = target.index,
                         qualityVariants = qualityVariants,
                         activeQualityId = activeQualityId,
-                        initialSeekMs = resumePositionMs
+                        initialSeekMs = resumePositionMs,
+                        relatedResults = relatedResults
                     )
                 } else {
                     showMessage("В раздаче не найдено видеофайлов")
