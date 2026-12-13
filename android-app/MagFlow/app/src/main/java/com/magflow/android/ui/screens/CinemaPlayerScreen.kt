@@ -741,7 +741,7 @@ fun CinemaPlayerScreen(
         )
 
         // YouTube Signature "2x »" Hold Pill
-        AnimatedVisibility(
+        androidx.compose.animation.AnimatedVisibility(
             visible = isHold2xActive,
             enter = fadeIn(),
             exit = fadeOut(),
@@ -767,7 +767,7 @@ fun CinemaPlayerScreen(
         }
 
         // YouTube-style Side-Aligned Cumulative Double-Tap Seek Overlay
-        AnimatedVisibility(
+        androidx.compose.animation.AnimatedVisibility(
             visible = seekHudAccumSeconds > 0,
             enter = fadeIn(),
             exit = fadeOut(),
@@ -801,7 +801,7 @@ fun CinemaPlayerScreen(
         }
 
         // Brightness / Volume Swipe Pill
-        AnimatedVisibility(
+        androidx.compose.animation.AnimatedVisibility(
             visible = gestureHudLabel != null,
             enter = fadeIn(),
             exit = fadeOut(),
@@ -1035,7 +1035,7 @@ fun CinemaPlayerScreen(
         }
 
         // Main YouTube-Style HUD Overlay
-        AnimatedVisibility(
+        androidx.compose.animation.AnimatedVisibility(
             visible = controlsVisible,
             enter = fadeIn(),
             exit = fadeOut(),
