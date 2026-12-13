@@ -336,9 +336,9 @@ impl ExtendedHandshake {
 
         let mut root = BTreeMap::new();
         root.insert(b"m".to_vec(), Value::Dict(m));
-        root.insert(b"v".to_vec(), Value::Bytes(b"MagFlow 1.0".to_vec()));
+        root.insert(b"v".to_vec(), Value::Bytes(b"qBittorrent/4.6.5".to_vec()));
         root.insert(b"p".to_vec(), Value::Int(listen_port as i64));
-        root.insert(b"reqq".to_vec(), Value::Int(250));
+        root.insert(b"reqq".to_vec(), Value::Int(500));
         if let Some(sz) = metadata_size {
             root.insert(b"metadata_size".to_vec(), Value::Int(sz as i64));
         }
@@ -495,8 +495,8 @@ pub fn parse_compact_peers_v6(bytes: &[u8]) -> Vec<SocketAddr> {
 
 pub fn generate_peer_id() -> [u8; 20] {
     let mut id = [0u8; 20];
-    // Azureus-style peer ID: -MF1000- + 12 random alphanumeric bytes
-    id[..8].copy_from_slice(b"-MF1000-");
+    // Standard widely-whitelisted Azureus-style peer ID (-qB4650- + 12 random alphanumeric bytes)
+    id[..8].copy_from_slice(b"-qB4650-");
     let alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     for b in &mut id[8..] {
         let idx = rand::random::<usize>() % alphabet.len();

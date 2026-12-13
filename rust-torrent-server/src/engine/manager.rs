@@ -1,9 +1,12 @@
-use crate::engine::peer_conn::{metadata_piece_count, run_peer_session};
+use crate::engine::peer_conn::{
+    metadata_piece_count, run_incoming_peer_session, run_peer_session,
+};
 use crate::engine::scheduler::{BlockRequest, PieceScheduler};
 use crate::engine::storage::MemoryPieceCache;
 use crate::protocol::dht::DhtNode;
 use crate::protocol::magnet::{InfoHash, MagnetLink};
 use crate::protocol::metainfo::TorrentMetainfo;
+use crate::protocol::mse;
 use crate::protocol::tracker::{self, AnnounceEvent, AnnounceRequest};
 use crate::protocol::wire::{generate_peer_id, METADATA_PIECE_SIZE};
 use serde::{Deserialize, Serialize};
@@ -13,10 +16,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, watch, Notify, RwLock};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock, Semaphore};
 use tracing::{info, warn};
 
-/// Default fallback open trackers appended when a non-private magnet has few/blocked trackers.
+/// Fast public & RuTracker-compatible open trackers merged into every non-private torrent.
 const FALLBACK_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
@@ -26,8 +30,15 @@ const FALLBACK_TRACKERS: &[&str] = &[
     "udp://tracker.openbittorrent.com:6969/announce",
     "udp://tracker.dler.org:6969/announce",
     "udp://explodie.org:6969/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "udp://opentor.net:6969/announce",
+    "udp://tracker.cyberia.is:6969/announce",
     "udp://retracker.lanta-net.ru:2710/announce",
     "http://bt.t-ru.org/ann?magnet",
+    "http://bt2.t-ru.org/ann?magnet",
+    "http://bt3.t-ru.org/ann?magnet",
+    "http://bt4.t-ru.org/ann?magnet",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +134,8 @@ pub struct ServerSettings {
     pub ram_cache_mb: usize,
     #[serde(default = "default_on_demand_only")]
     pub on_demand_only: bool,
+    #[serde(default = "default_no_upload")]
+    pub no_upload: bool,
 }
 
 fn default_ram_cache_mb() -> usize {
@@ -133,17 +146,22 @@ fn default_on_demand_only() -> bool {
     true
 }
 
+fn default_no_upload() -> bool {
+    true
+}
+
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
             max_download_bps: 0, // unlimited
             max_upload_bps: 0,
-            max_peers_per_torrent: 100,
+            max_peers_per_torrent: 200,
             sequential_default: true,
             dht_enabled: true,
             pex_enabled: true,
             ram_cache_mb: 128,
             on_demand_only: true, // Zero-disk on-demand relay by default
+            no_upload: true,      // Stealth zero-upload leech-only mode by default
         }
     }
 }
@@ -327,11 +345,21 @@ pub struct TorrentRuntime {
     reannounce_notify: Arc<Notify>,
     events_tx: broadcast::Sender<TorrentEvent>,
     settings: Arc<RwLock<ServerSettings>>,
+    no_upload_flag: Arc<AtomicBool>,
 }
 
 impl TorrentRuntime {
     pub fn is_stopped_or_paused(&self) -> bool {
         self.paused_or_stopped.load(Ordering::Relaxed) || self.removed.load(Ordering::Relaxed)
+    }
+
+    pub fn no_upload_enabled(&self) -> bool {
+        self.no_upload_flag.load(Ordering::Relaxed)
+    }
+
+    pub async fn has_many_known_peers(&self) -> bool {
+        let g = self.inner.read().await;
+        g.known_peers.len() > g.connected_peers.len().saturating_add(20)
     }
 
     pub async fn has_metadata(&self) -> bool {
@@ -473,6 +501,24 @@ impl TorrentRuntime {
                 uploaded_bytes: 0,
             },
         );
+    }
+
+    pub async fn try_register_incoming_peer(&self, addr: SocketAddr, peer_id: [u8; 20]) -> bool {
+        let max_peers = self.settings.read().await.max_peers_per_torrent;
+        let client_guess = String::from_utf8_lossy(&peer_id[..8]).to_string();
+        let mut guard = self.inner.write().await;
+        if guard.connected_peers.contains_key(&addr) || guard.connected_peers.len() >= max_peers {
+            return false;
+        }
+        guard.connected_peers.insert(
+            addr,
+            PeerStats {
+                client: client_guess,
+                downloaded_bytes: 0,
+                uploaded_bytes: 0,
+            },
+        );
+        true
     }
 
     pub async fn set_peer_client(&self, addr: SocketAddr, client: String) {
@@ -639,7 +685,7 @@ impl TorrentRuntime {
         {
             let mut guard = self.inner.write().await;
             for p in peers {
-                if guard.known_peers.len() < 1000 && guard.known_peers.insert(p) {
+                if guard.known_peers.len() < 4000 && guard.known_peers.insert(p) {
                     added = true;
                 }
             }
@@ -1019,6 +1065,7 @@ pub struct TorrentManager {
     dht: Option<Arc<DhtNode>>,
     torrents: Arc<RwLock<HashMap<String, Arc<TorrentRuntime>>>>,
     settings: Arc<RwLock<ServerSettings>>,
+    no_upload_flag: Arc<AtomicBool>,
     events_tx: broadcast::Sender<TorrentEvent>,
 }
 
@@ -1051,11 +1098,13 @@ impl TorrentManager {
         };
 
         let (events_tx, _) = broadcast::channel(256);
-        let settings = Arc::new(RwLock::new(ServerSettings {
+        let initial_settings = ServerSettings {
             dht_enabled: enable_dht,
             ram_cache_mb: ram_cache_mb.clamp(16, 2048),
             ..Default::default()
-        }));
+        };
+        let no_upload_flag = Arc::new(AtomicBool::new(initial_settings.no_upload));
+        let settings = Arc::new(RwLock::new(initial_settings));
 
         let mgr = Arc::new(Self {
             download_dir,
@@ -1065,8 +1114,88 @@ impl TorrentManager {
             dht,
             torrents: Arc::new(RwLock::new(HashMap::new())),
             settings,
+            no_upload_flag,
             events_tx,
         });
+
+        // Start Incoming BitTorrent TCP Listener (accepts both Plaintext and MSE/PE encrypted peers)
+        if listen_port > 0 {
+            let inc_mgr = mgr.clone();
+            tokio::spawn(async move {
+                match TcpListener::bind(("0.0.0.0", listen_port)).await {
+                    Ok(listener) => {
+                        info!(
+                            "BitTorrent incoming TCP listener (Plain + MSE/PE) bound on 0.0.0.0:{listen_port}"
+                        );
+                        let handshake_sem = Arc::new(Semaphore::new(64));
+                        loop {
+                            let Ok((stream, addr)) = listener.accept().await else {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            };
+                            let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
+                            let mgr_conn = inc_mgr.clone();
+                            tokio::spawn(async move {
+                                let _ = stream.set_nodelay(true);
+                                let hashes: Vec<InfoHash> = mgr_conn
+                                    .torrents
+                                    .read()
+                                    .await
+                                    .values()
+                                    .filter(|rt| !rt.is_stopped_or_paused())
+                                    .map(|rt| rt.info_hash)
+                                    .collect();
+                                if hashes.is_empty() {
+                                    drop(permit);
+                                    return;
+                                }
+                                let incoming = match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    mse::accept_incoming_peer(stream, &hashes),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(inc)) => inc,
+                                    _ => {
+                                        drop(permit);
+                                        return;
+                                    }
+                                };
+                                // Release handshake concurrency slot before running long-lived peer loop
+                                drop(permit);
+
+                                let runtime = {
+                                    let map = mgr_conn.torrents.read().await;
+                                    map.values()
+                                        .find(|rt| rt.info_hash == incoming.info_hash)
+                                        .cloned()
+                                };
+                                if let Some(rt) = runtime {
+                                    run_incoming_peer_session(
+                                        addr,
+                                        rt,
+                                        incoming.remote_hs,
+                                        mgr_conn.peer_id,
+                                        mgr_conn.listen_port,
+                                        incoming.reader,
+                                        incoming.writer,
+                                    )
+                                    .await;
+                                }
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "BitTorrent incoming TCP listener on port {listen_port} failed ({e}); outgoing peers still active"
+                        );
+                    }
+                }
+            });
+        }
 
         // Start 1-second speed & progress ticker
         let tick_mgr = mgr.clone();
@@ -1122,7 +1251,9 @@ impl TorrentManager {
 
     pub async fn update_settings(&self, mut new_settings: ServerSettings) -> ServerSettings {
         new_settings.ram_cache_mb = new_settings.ram_cache_mb.clamp(16, 2048);
-        new_settings.max_peers_per_torrent = new_settings.max_peers_per_torrent.clamp(5, 300);
+        new_settings.max_peers_per_torrent = new_settings.max_peers_per_torrent.clamp(5, 500);
+        self.no_upload_flag
+            .store(new_settings.no_upload, Ordering::Relaxed);
         {
             let mut guard = self.settings.write().await;
             *guard = new_settings.clone();
@@ -1163,7 +1294,8 @@ impl TorrentManager {
 
         let seq = sequential.unwrap_or(self.settings.read().await.sequential_default);
         let mut trackers = parsed.trackers.clone();
-        if parsed.peer_addresses.is_empty() && trackers.len() < 3 {
+        // Always merge fast public & RU open trackers for magnets (unless pinned to explicit test x.pe peers)
+        if parsed.peer_addresses.is_empty() {
             for &tr in FALLBACK_TRACKERS {
                 if !trackers.iter().any(|existing| existing == tr) {
                     trackers.push(tr.to_string());
@@ -1225,6 +1357,7 @@ impl TorrentManager {
             reannounce_notify: Arc::new(Notify::new()),
             events_tx: self.events_tx.clone(),
             settings: self.settings.clone(),
+            no_upload_flag: self.no_upload_flag.clone(),
         });
 
         self.torrents.write().await.insert(id.clone(), runtime.clone());
@@ -1247,11 +1380,19 @@ impl TorrentManager {
         }
 
         let seq = sequential.unwrap_or(self.settings.read().await.sequential_default);
+        let mut merged_trackers = meta.trackers.clone();
+        if !meta.is_private {
+            for &tr in FALLBACK_TRACKERS {
+                if !merged_trackers.iter().any(|existing| existing == tr) {
+                    merged_trackers.push(tr.to_string());
+                }
+            }
+        }
         let magnet = MagnetLink {
             info_hash: meta.info_hash,
             info_hash_hex: id.clone(),
             display_name: Some(meta.name.clone()),
-            trackers: meta.trackers.clone(),
+            trackers: merged_trackers.clone(),
             exact_length: Some(meta.total_length),
             web_seeds: Vec::new(),
             peer_addresses: Vec::new(),
@@ -1284,7 +1425,7 @@ impl TorrentManager {
                 metadata_assembler: MetadataAssembler::default(),
                 sequential: seq,
                 initial_selected_files: selected_files,
-                trackers: meta.trackers.clone(),
+                trackers: merged_trackers,
                 tracker_statuses: HashMap::new(),
                 known_peers: HashSet::new(),
                 connected_peers: HashMap::new(),
@@ -1309,6 +1450,7 @@ impl TorrentManager {
             reannounce_notify: Arc::new(Notify::new()),
             events_tx: self.events_tx.clone(),
             settings: self.settings.clone(),
+            no_upload_flag: self.no_upload_flag.clone(),
         });
 
         runtime.install_metadata(meta).await;
@@ -1327,6 +1469,7 @@ impl TorrentManager {
         let disc_rt = runtime.clone();
         let disc_settings = settings.clone();
         tokio::spawn(async move {
+            let mut announced_once = false;
             loop {
                 if disc_rt.removed.load(Ordering::Relaxed) {
                     break;
@@ -1340,14 +1483,25 @@ impl TorrentManager {
                         )
                     };
 
+                    let event = if !announced_once {
+                        announced_once = true;
+                        AnnounceEvent::Started
+                    } else {
+                        AnnounceEvent::None
+                    };
+
                     let req = AnnounceRequest {
                         info_hash: disc_rt.info_hash,
                         peer_id,
                         port: listen_port,
-                        uploaded: disc_rt.total_uploaded_counter.load(Ordering::Relaxed),
+                        uploaded: if disc_rt.no_upload_enabled() {
+                            0
+                        } else {
+                            disc_rt.total_uploaded_counter.load(Ordering::Relaxed)
+                        },
                         downloaded: disc_rt.total_downloaded_counter.load(Ordering::Relaxed),
                         left: 1,
-                        event: AnnounceEvent::Started,
+                        event,
                         numwant: 200,
                     };
 
@@ -1403,7 +1557,7 @@ impl TorrentManager {
                     }
                 }
                 let active_peers = disc_rt.inner.read().await.connected_peers.len();
-                let wait_secs = if active_peers < 8 { 10 } else { 30 };
+                let wait_secs = if active_peers < 30 { 12 } else { 30 };
                 tokio::select! {
                     _ = disc_rt.reannounce_notify.notified() => {},
                     _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {},
@@ -1411,46 +1565,139 @@ impl TorrentManager {
             }
         });
 
-        // 2. Peer Connection Pool Loop
+        // 2. Smart Peer Connection Pool Loop:
+        //    - Strictly prioritizes NEVER-TRIED peers ahead of retries (prevents dead-IP retry storms)
+        //    - Exponential failure backoff: 30s -> 90s -> 300s -> 900s
+        //    - Bounded 96 concurrent dials (released immediately after handshake so active peers reach max_peers)
         tokio::spawn(async move {
-            let mut attempted: HashMap<SocketAddr, Instant> = HashMap::new();
+            #[derive(Clone, Copy)]
+            struct DialState {
+                last_attempt: Instant,
+                failures: u32,
+                in_progress: bool,
+            }
+
+            fn backoff_for_failures(failures: u32) -> Duration {
+                match failures {
+                    0 => Duration::from_secs(20),
+                    1 => Duration::from_secs(30),
+                    2 => Duration::from_secs(90),
+                    3 => Duration::from_secs(300),
+                    _ => Duration::from_secs(900),
+                }
+            }
+
+            let dial_states: Arc<Mutex<HashMap<SocketAddr, DialState>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let dial_sem = Arc::new(Semaphore::new(96));
+
             loop {
                 if runtime.removed.load(Ordering::Relaxed) {
                     break;
                 }
+                let mut active_count = 0usize;
                 if !runtime.is_stopped_or_paused() {
                     let max_peers = settings.read().await.max_peers_per_torrent;
-                    let (active_count, candidates): (usize, Vec<SocketAddr>) = {
+                    let (active, disconnected_known): (usize, Vec<SocketAddr>) = {
                         let g = runtime.inner.read().await;
                         let active = g.connected_peers.len();
-                        let now = Instant::now();
-                        let cands = g
+                        let list = g
                             .known_peers
                             .iter()
                             .copied()
-                            .filter(|addr| {
-                                !g.connected_peers.contains_key(addr)
-                                    && attempted
-                                        .get(addr)
-                                        .map(|t| now.duration_since(*t) > Duration::from_secs(10))
-                                        .unwrap_or(true)
-                            })
+                            .filter(|addr| !g.connected_peers.contains_key(addr))
                             .collect();
-                        (active, cands)
+                        (active, list)
                     };
+                    active_count = active;
 
                     let slots = max_peers.saturating_sub(active_count);
-                    for addr in candidates.into_iter().take(slots.min(48)) {
-                        attempted.insert(addr, Instant::now());
-                        let rt_p = runtime.clone();
-                        tokio::spawn(async move {
-                            run_peer_session(addr, rt_p, peer_id, listen_port).await;
-                        });
+                    if slots > 0 && !disconnected_known.is_empty() {
+                        let now = Instant::now();
+                        let mut untried: Vec<SocketAddr> = Vec::new();
+                        let mut retryable: Vec<(u32, Instant, SocketAddr)> = Vec::new();
+
+                        {
+                            let mut states = dial_states.lock().await;
+                            // Keep dial_states bounded over long sessions
+                            if states.len() > 8000 {
+                                states.retain(|_, st| {
+                                    st.in_progress
+                                        || now.duration_since(st.last_attempt)
+                                            < Duration::from_secs(1800)
+                                });
+                            }
+
+                            for addr in disconnected_known {
+                                match states.get(&addr) {
+                                    None => untried.push(addr),
+                                    Some(st) if !st.in_progress => {
+                                        if now.duration_since(st.last_attempt)
+                                            >= backoff_for_failures(st.failures)
+                                        {
+                                            retryable.push((st.failures, st.last_attempt, addr));
+                                        }
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+
+                        retryable.sort_by_key(|(fails, ts, _)| (*fails, *ts));
+
+                        let batch_limit = slots.min(80);
+                        let ordered = untried
+                            .into_iter()
+                            .chain(retryable.into_iter().map(|(_, _, addr)| addr))
+                            .take(batch_limit);
+
+                        for addr in ordered {
+                            let Ok(permit) = dial_sem.clone().try_acquire_owned() else {
+                                break;
+                            };
+                            {
+                                let mut states = dial_states.lock().await;
+                                states
+                                    .entry(addr)
+                                    .and_modify(|st| {
+                                        st.in_progress = true;
+                                        st.last_attempt = Instant::now();
+                                    })
+                                    .or_insert(DialState {
+                                        last_attempt: Instant::now(),
+                                        failures: 0,
+                                        in_progress: true,
+                                    });
+                            }
+                            let rt_p = runtime.clone();
+                            let ds = dial_states.clone();
+                            tokio::spawn(async move {
+                                let connected = run_peer_session(
+                                    addr,
+                                    rt_p,
+                                    peer_id,
+                                    listen_port,
+                                    Some(permit),
+                                )
+                                .await;
+                                let mut states = ds.lock().await;
+                                if let Some(st) = states.get_mut(&addr) {
+                                    st.in_progress = false;
+                                    st.last_attempt = Instant::now();
+                                    if connected {
+                                        st.failures = 0;
+                                    } else {
+                                        st.failures = st.failures.saturating_add(1);
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
+                let poll_ms = if active_count < 30 { 500 } else { 1000 };
                 tokio::select! {
                     _ = runtime.new_peer_notify.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                    _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {},
                 }
             }
         });

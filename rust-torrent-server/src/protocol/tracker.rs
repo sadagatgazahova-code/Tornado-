@@ -17,7 +17,7 @@ fn http_tracker_client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(5))
             .pool_max_idle_per_host(8)
-            .user_agent("MagFlow/1.0")
+            .user_agent("qBittorrent/4.6.5")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -115,7 +115,7 @@ async fn announce_http(
 ) -> Result<AnnounceResponse, TrackerError> {
     let sep = if tracker_url.contains('?') { '&' } else { '?' };
     let mut url = format!(
-        "{}{}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant={}",
+        "{}{}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&no_peer_id=1&supportcrypto=1&numwant={}",
         tracker_url,
         sep,
         percent_encode_bytes(&req.info_hash),

@@ -20,6 +20,7 @@ const BOOTSTRAP_NODES: &[&str] = &[
     "dht.transmissionbt.com:6881",
     "router.utorrent.com:6881",
     "dht.aelitis.com:6881",
+    "dht.libtorrent.org:25401",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -209,18 +210,18 @@ impl DhtNode {
         let mut queried: HashSet<SocketAddrV4> = HashSet::new();
 
         // Seed frontier from routing table; if table is empty, try bootstrap routers directly.
-        let mut frontier: Vec<CompactNode> = self.table.read().await.closest_nodes(&info_hash, 16);
+        let mut frontier: Vec<CompactNode> = self.table.read().await.closest_nodes(&info_hash, 24);
         if frontier.is_empty() {
             self.bootstrap().await;
-            frontier = self.table.read().await.closest_nodes(&info_hash, 16);
+            frontier = self.table.read().await.closest_nodes(&info_hash, 24);
         }
 
-        // Up to 4 iterative rounds of parallel `get_peers`
-        for _round in 0..4 {
+        // Up to 6 iterative rounds of parallel `get_peers` (12 concurrent queries/round)
+        for _round in 0..6 {
             let batch: Vec<CompactNode> = frontier
                 .iter()
                 .filter(|n| !queried.contains(&n.addr))
-                .take(8)
+                .take(12)
                 .copied()
                 .collect();
             if batch.is_empty() {
@@ -245,9 +246,11 @@ impl DhtNode {
                     for p in &resp.peers {
                         discovered_peers.insert(*p);
                     }
-                    if let Some(token) = resp.token {
-                        // Announce ourselves so other peers can find us
-                        let _ = self.send_announce_peer(addr, info_hash, listen_port, &token).await;
+                    if listen_port > 0 {
+                        if let Some(token) = resp.token {
+                            // Announce ourselves so incoming seeders can also connect back
+                            let _ = self.send_announce_peer(addr, info_hash, listen_port, &token).await;
+                        }
                     }
                     let mut tbl = self.table.write().await;
                     for n in resp.nodes {
@@ -259,12 +262,12 @@ impl DhtNode {
                 }
             }
 
-            if discovered_peers.len() >= 60 {
+            if discovered_peers.len() >= 200 {
                 break;
             }
             frontier.extend(next_candidates);
             frontier.sort_by_key(|n| xor_distance(&n.id, &info_hash));
-            frontier.truncate(32);
+            frontier.truncate(48);
         }
 
         discovered_peers.into_iter().collect()
