@@ -800,205 +800,61 @@ struct CinemaPlayerView: View {
 
     // MARK: - Unified YouTube Settings Sheet
 
+    private struct ResolutionCapOption: Identifiable {
+        let height: Int
+        let label: String
+        var id: Int { height }
+    }
+
+    private struct SleepTimerOption: Identifiable {
+        let seconds: Int
+        let label: String
+        var id: Int { seconds }
+    }
+
+    private static let resolutionCapOptions: [ResolutionCapOption] = [
+        ResolutionCapOption(height: 0, label: "Авто"),
+        ResolutionCapOption(height: 2160, label: "2160p (4K)"),
+        ResolutionCapOption(height: 1440, label: "1440p (2K)"),
+        ResolutionCapOption(height: 1080, label: "1080p (FHD)"),
+        ResolutionCapOption(height: 720, label: "720p (HD)"),
+        ResolutionCapOption(height: 480, label: "480p (SD)"),
+        ResolutionCapOption(height: 360, label: "360p")
+    ]
+
+    private static let playbackRateOptions: [Float] = [
+        0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0
+    ]
+
+    private static let sleepTimerOptions: [SleepTimerOption] = [
+        SleepTimerOption(seconds: 0, label: "Выключен"),
+        SleepTimerOption(seconds: 15 * 60, label: "15 минут"),
+        SleepTimerOption(seconds: 30 * 60, label: "30 минут"),
+        SleepTimerOption(seconds: 45 * 60, label: "45 минут"),
+        SleepTimerOption(seconds: 60 * 60, label: "60 минут"),
+        SleepTimerOption(seconds: -1, label: "Конец видео")
+    ]
+
+    private func isSleepTimerSelected(_ seconds: Int) -> Bool {
+        if seconds == 0 { return sleepTimerMode == 0 }
+        if seconds == -1 { return sleepTimerMode == -1 }
+        return sleepTimerMode > 0 && abs(sleepTimerMode - seconds) <= 60
+    }
+
     private var settingsSheet: some View {
         NavigationStack {
             Group {
                 switch settingsPage {
                 case .main:
-                    List {
-                        Button { settingsPage = .quality } label: {
-                            settingsRow(
-                                icon: "sparkles.tv",
-                                title: "Качество",
-                                value: request.qualityVariants.count > 1 ? "\(activeQualityBadge) (\(request.qualityVariants.count) вар.)" : activeQualityBadge
-                            )
-                        }
-                        Button { settingsPage = .speed } label: {
-                            settingsRow(
-                                icon: "speedometer",
-                                title: "Скорость воспроизведения",
-                                value: playbackRate == 1.0 ? "Обычная" : String(format: "%.2gx", playbackRate)
-                            )
-                        }
-                        Button { settingsPage = .tracks } label: {
-                            settingsRow(
-                                icon: "captions.bubble",
-                                title: "Аудиодорожка и субтитры",
-                                value: selectedAudioOption?.displayName ?? "Стандарт"
-                            )
-                        }
-                        Button { settingsPage = .sleepTimer } label: {
-                            settingsRow(
-                                icon: "moon.fill",
-                                title: "Таймер сна",
-                                value: sleepTimerMode == -1 ? "Конец видео" : (sleepTimerMode > 0 ? "\((sleepTimerMode + 59) / 60) мин" : "Выкл")
-                            )
-                        }
-
-                        Toggle("Повтор видео", isOn: $isLoopEnabled)
-                        Toggle("Статистика для сисадминов", isOn: $showStatsForNerds)
-                    }
-                    .navigationTitle("Настройки видео")
-
+                    settingsMainPage
                 case .quality:
-                    List {
-                        if !request.qualityVariants.isEmpty {
-                            Section("Варианты раздач (переключение без потери позиции)") {
-                                ForEach(request.qualityVariants) { variant in
-                                    let isCurrent = variant.id == request.activeQualityId
-                                    Button {
-                                        showSettingsSheet = false
-                                        if !isCurrent {
-                                            onSwitchQuality(variant, currentTime)
-                                        }
-                                    } label: {
-                                        HStack {
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                HStack(spacing: 6) {
-                                                    Text(variant.qualityLabel)
-                                                        .font(.subheadline.weight(.bold))
-                                                        .foregroundStyle(.primary)
-                                                    Text("\(variant.sizeFormatted) • ↑\(variant.seeders)")
-                                                        .font(.caption.weight(.semibold))
-                                                        .foregroundStyle(.green)
-                                                }
-                                                Text("\(variant.trackerName) • \(variant.title)")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(1)
-                                            }
-                                            Spacer()
-                                            if isCurrent {
-                                                Image(systemName: "checkmark").foregroundStyle(.blue)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Section("Лимит разрешения AVPlayer (HLS / авто)") {
-                            ForEach([(0, "Авто"), (2160, "2160p (4K)"), (1440, "1440p (2K)"), (1080, "1080p (FHD)"), (720, "720p (HD)"), (480, "480p (SD)"), (360, "360p")], id: \.0) { height, label in
-                                Button {
-                                    applyResolutionCap(height)
-                                    showSettingsSheet = false
-                                } label: {
-                                    HStack {
-                                        Text(label).foregroundStyle(.primary)
-                                        Spacer()
-                                        if maxResolutionHeight == height {
-                                            Image(systemName: "checkmark").foregroundStyle(.blue)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .navigationTitle("Качество")
-
+                    settingsQualityPage
                 case .speed:
-                    List {
-                        ForEach([Float(0.25), 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0], id: \.self) { rate in
-                            Button {
-                                playbackRate = rate
-                                if isPlaying { player.rate = rate }
-                                showSettingsSheet = false
-                            } label: {
-                                HStack {
-                                    Text(rate == 1.0 ? "Обычная (1.0x)" : String(format: "%.2gx", rate))
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    if rate == playbackRate {
-                                        Image(systemName: "checkmark").foregroundStyle(.blue)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .navigationTitle("Скорость")
-
+                    settingsSpeedPage
                 case .tracks:
-                    List {
-                        Section("Аудиодорожки") {
-                            if let group = audioGroup, !group.options.isEmpty {
-                                ForEach(group.options, id: \.self) { opt in
-                                    Button {
-                                        player.currentItem?.select(opt, in: group)
-                                        selectedAudioOption = opt
-                                        showSettingsSheet = false
-                                    } label: {
-                                        HStack {
-                                            Text(opt.displayName).foregroundStyle(.primary)
-                                            Spacer()
-                                            if selectedAudioOption == opt {
-                                                Image(systemName: "checkmark").foregroundStyle(.blue)
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                Text("Стандартная аудиодорожка").foregroundStyle(.secondary)
-                            }
-                        }
-
-                        Section("Субтитры") {
-                            if let group = subtitleGroup, !group.options.isEmpty {
-                                Button {
-                                    player.currentItem?.select(nil, in: group)
-                                    selectedSubtitleOption = nil
-                                    showSettingsSheet = false
-                                } label: {
-                                    HStack {
-                                        Text("Выключены").foregroundStyle(.primary)
-                                        Spacer()
-                                        if selectedSubtitleOption == nil {
-                                            Image(systemName: "checkmark").foregroundStyle(.blue)
-                                        }
-                                    }
-                                }
-                                ForEach(group.options, id: \.self) { opt in
-                                    Button {
-                                        player.currentItem?.select(opt, in: group)
-                                        selectedSubtitleOption = opt
-                                        showSettingsSheet = false
-                                    } label: {
-                                        HStack {
-                                            Text(opt.displayName).foregroundStyle(.primary)
-                                            Spacer()
-                                            if selectedSubtitleOption == opt {
-                                                Image(systemName: "checkmark").foregroundStyle(.blue)
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                Text("Субтитры не обнаружены").foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .navigationTitle("Аудио и субтитры")
-
+                    settingsTracksPage
                 case .sleepTimer:
-                    List {
-                        ForEach([(0, "Выключен"), (15 * 60, "15 минут"), (30 * 60, "30 минут"), (45 * 60, "45 минут"), (60 * 60, "60 минут"), (-1, "Конец видео")], id: \.0) { sec, label in
-                            Button {
-                                sleepTimerMode = sec
-                                showSettingsSheet = false
-                            } label: {
-                                HStack {
-                                    Text(label).foregroundStyle(.primary)
-                                    Spacer()
-                                    let active = (sec == 0 && sleepTimerMode == 0)
-                                        || (sec == -1 && sleepTimerMode == -1)
-                                        || (sec > 0 && sleepTimerMode > 0 && abs(sleepTimerMode - sec) <= 60)
-                                    if active {
-                                        Image(systemName: "checkmark").foregroundStyle(.blue)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .navigationTitle("Таймер сна")
+                    settingsSleepTimerPage
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -1013,6 +869,202 @@ struct CinemaPlayerView: View {
                 }
             }
         }
+    }
+
+    private var settingsMainPage: some View {
+        let qualityText = request.qualityVariants.count > 1
+            ? "\(activeQualityBadge) (\(request.qualityVariants.count) вар.)"
+            : activeQualityBadge
+        let speedText = playbackRate == 1.0 ? "Обычная" : String(format: "%.2gx", playbackRate)
+        let sleepText: String = {
+            if sleepTimerMode == -1 { return "Конец видео" }
+            if sleepTimerMode > 0 { return "\((sleepTimerMode + 59) / 60) мин" }
+            return "Выкл"
+        }()
+
+        return List {
+            Button { settingsPage = .quality } label: {
+                settingsRow(icon: "sparkles.tv", title: "Качество", value: qualityText)
+            }
+            Button { settingsPage = .speed } label: {
+                settingsRow(icon: "speedometer", title: "Скорость воспроизведения", value: speedText)
+            }
+            Button { settingsPage = .tracks } label: {
+                settingsRow(icon: "captions.bubble", title: "Аудиодорожка и субтитры", value: selectedAudioOption?.displayName ?? "Стандарт")
+            }
+            Button { settingsPage = .sleepTimer } label: {
+                settingsRow(icon: "moon.fill", title: "Таймер сна", value: sleepText)
+            }
+
+            Toggle("Повтор видео", isOn: $isLoopEnabled)
+            Toggle("Статистика для сисадминов", isOn: $showStatsForNerds)
+        }
+        .navigationTitle("Настройки видео")
+    }
+
+    private var settingsQualityPage: some View {
+        List {
+            if !request.qualityVariants.isEmpty {
+                Section("Варианты раздач (переключение без потери позиции)") {
+                    ForEach(request.qualityVariants) { variant in
+                        qualityVariantRow(variant)
+                    }
+                }
+            }
+
+            Section("Лимит разрешения AVPlayer (HLS / авто)") {
+                ForEach(Self.resolutionCapOptions) { opt in
+                    Button {
+                        applyResolutionCap(opt.height)
+                        showSettingsSheet = false
+                    } label: {
+                        HStack {
+                            Text(opt.label).foregroundStyle(.primary)
+                            Spacer()
+                            if maxResolutionHeight == opt.height {
+                                Image(systemName: "checkmark").foregroundStyle(.blue)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Качество")
+    }
+
+    private func qualityVariantRow(_ variant: CinemaQualityVariant) -> some View {
+        let isCurrent = variant.id == request.activeQualityId
+        return Button {
+            showSettingsSheet = false
+            if !isCurrent {
+                onSwitchQuality(variant, currentTime)
+            }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(variant.qualityLabel)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text("\(variant.sizeFormatted) • ↑\(variant.seeders)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    }
+                    Text("\(variant.trackerName) • \(variant.title)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if isCurrent {
+                    Image(systemName: "checkmark").foregroundStyle(.blue)
+                }
+            }
+        }
+    }
+
+    private var settingsSpeedPage: some View {
+        List {
+            ForEach(Self.playbackRateOptions, id: \.self) { rate in
+                Button {
+                    playbackRate = rate
+                    if isPlaying { player.rate = rate }
+                    showSettingsSheet = false
+                } label: {
+                    HStack {
+                        Text(rate == 1.0 ? "Обычная (1.0x)" : String(format: "%.2gx", rate))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if rate == playbackRate {
+                            Image(systemName: "checkmark").foregroundStyle(.blue)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Скорость")
+    }
+
+    private var settingsTracksPage: some View {
+        List {
+            Section("Аудиодорожки") {
+                if let group = audioGroup, !group.options.isEmpty {
+                    ForEach(group.options, id: \.self) { opt in
+                        Button {
+                            player.currentItem?.select(opt, in: group)
+                            selectedAudioOption = opt
+                            showSettingsSheet = false
+                        } label: {
+                            HStack {
+                                Text(opt.displayName).foregroundStyle(.primary)
+                                Spacer()
+                                if selectedAudioOption == opt {
+                                    Image(systemName: "checkmark").foregroundStyle(.blue)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text("Стандартная аудиодорожка").foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Субтитры") {
+                if let group = subtitleGroup, !group.options.isEmpty {
+                    Button {
+                        player.currentItem?.select(nil, in: group)
+                        selectedSubtitleOption = nil
+                        showSettingsSheet = false
+                    } label: {
+                        HStack {
+                            Text("Выключены").foregroundStyle(.primary)
+                            Spacer()
+                            if selectedSubtitleOption == nil {
+                                Image(systemName: "checkmark").foregroundStyle(.blue)
+                            }
+                        }
+                    }
+                    ForEach(group.options, id: \.self) { opt in
+                        Button {
+                            player.currentItem?.select(opt, in: group)
+                            selectedSubtitleOption = opt
+                            showSettingsSheet = false
+                        } label: {
+                            HStack {
+                                Text(opt.displayName).foregroundStyle(.primary)
+                                Spacer()
+                                if selectedSubtitleOption == opt {
+                                    Image(systemName: "checkmark").foregroundStyle(.blue)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text("Субтитры не обнаружены").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("Аудио и субтитры")
+    }
+
+    private var settingsSleepTimerPage: some View {
+        List {
+            ForEach(Self.sleepTimerOptions) { opt in
+                Button {
+                    sleepTimerMode = opt.seconds
+                    showSettingsSheet = false
+                } label: {
+                    HStack {
+                        Text(opt.label).foregroundStyle(.primary)
+                        Spacer()
+                        if isSleepTimerSelected(opt.seconds) {
+                            Image(systemName: "checkmark").foregroundStyle(.blue)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Таймер сна")
     }
 
     private func settingsRow(icon: String, title: String, value: String) -> some View {

@@ -60,7 +60,7 @@ struct ContentView: View {
             CinemaPlayerView(
                 request: request,
                 liveTorrent: liveTorrent,
-                isSwitchingQuality: store.preparingInstantWatchTitle != null,
+                isSwitchingQuality: store.preparingInstantWatchTitle != nil,
                 loadSavedPosition: { id in store.loadPlaybackPosition(mediaId: id) },
                 savePosition: { id, secs in store.savePlaybackPosition(mediaId: id, seconds: secs) },
                 onSwitchQuality: { variant, secs in

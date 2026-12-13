@@ -194,14 +194,18 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate {
                 self.notifyUpdate(t)
             }
 
-            self.lock.lock()
-            self.activeTurboTasks.removeValue(forKey: transfer.id)
-            self.lock.unlock()
+            self.removeTurboTask(id: transfer.id)
         }
 
-        lock.lock()
-        activeTurboTasks[transfer.id] = task
-        lock.unlock()
+        lock.withLock {
+            activeTurboTasks[transfer.id] = task
+        }
+    }
+
+    private func removeTurboTask(id: String) {
+        lock.withLock {
+            activeTurboTasks.removeValue(forKey: id)
+        }
     }
 
     // MARK: - URLSessionDownloadDelegate
