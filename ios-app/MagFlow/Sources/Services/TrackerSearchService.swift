@@ -188,7 +188,7 @@ final class TrackerSearchService {
             guard let title = strVal(obj, keys: [source.titleField, "title", "Title", "name", "Name", "release"]) else { continue }
 
             var magnet = strVal(obj, keys: [source.magnetField, "magnet", "MagnetUri", "magnetUri", "magnet_uri", "magnetLink", "link", "Link"]) ?? ""
-            if magnet.isEmpty, let hash = strVal(obj, keys: ["info_hash", "infoHash", "hash", "btih"]) {
+            if magnet.isEmpty, let hash = strVal(obj, keys: ["info_hash", "infoHash", "infohash", "hash", "btih"]) {
                 let isZeroPlaceholder = hash.allSatisfy { $0 == "0" }
                 if !isZeroPlaceholder && hash.count >= 32 {
                     magnet = buildMagnetFromHash(hash, title: title)
@@ -245,18 +245,29 @@ final class TrackerSearchService {
                enc.lowercased().hasPrefix("magnet:") {
                 magnet = enc
             }
-            if magnet.isEmpty, let hash = attrs["infohash"], !hash.isEmpty {
+            if magnet.isEmpty, let hash = attrs["infohash"] ?? extractXMLTag(block, tag: "nyaa:infoHash"), !hash.isEmpty {
                 magnet = buildMagnetFromHash(hash, title: title)
             }
             magnet = decodeHTMLEntities(magnet)
             guard magnet.lowercased().hasPrefix("magnet:") else { continue }
 
+            let nyaaSizeText = extractXMLTag(block, tag: "nyaa:size") ?? ""
+            var parsedNyaaSize: UInt64 = 0
+            if !nyaaSizeText.isEmpty {
+                let sm = regexMatches(pattern: #"(\d+(?:[.,]\d+)?)\s*(TB|GB|MB|KB|ТБ|ГБ|МБ|КБ|GiB|MiB|KiB)"#, in: nyaaSizeText)
+                if let first = sm.first, first.count > 2 {
+                    parsedNyaaSize = parseHumanSize(numStr: first[1], unit: first[2])
+                }
+            }
             let sizeBytes = UInt64(extractXMLTag(block, tag: "size") ?? "")
                 ?? UInt64(attrs["size"] ?? "")
+                ?? parsedNyaaSize
+            let seeders = Int(attrs["seeders"] ?? "")
+                ?? Int(extractXMLTag(block, tag: "nyaa:seeders") ?? "")
                 ?? 0
-            let seeders = Int(attrs["seeders"] ?? "") ?? 0
             let peers = Int(attrs["peers"] ?? "") ?? 0
-            let leechers = max(0, peers - seeders)
+            let leechers = Int(extractXMLTag(block, tag: "nyaa:leechers") ?? "")
+                ?? max(0, peers - seeders)
             let indexer = extractXMLTag(block, tag: "jackettindexer").map(decodeHTMLEntities) ?? source.name
 
             out.append(
@@ -264,6 +275,7 @@ final class TrackerSearchService {
                     title: title,
                     magnetUri: magnet,
                     sizeBytes: sizeBytes,
+                    sizeLabel: nyaaSizeText,
                     seeders: seeders,
                     leechers: leechers,
                     trackerName: indexer,
@@ -386,7 +398,7 @@ final class TrackerSearchService {
         case "TB", "ТБ": mult = 1024 * 1024 * 1024 * 1024
         case "GB", "ГБ", "GIB": mult = 1024 * 1024 * 1024
         case "MB", "МБ", "MIB": mult = 1024 * 1024
-        case "KB", "КБ": mult = 1024
+        case "KB", "КБ", "KIB": mult = 1024
         default: mult = 1
         }
         return UInt64(max(0, val * mult))

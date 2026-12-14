@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-private let sampleMovieQueries = ["Интерстеллар", "Дюна", "Матрица", "Оппенгеймер"]
+private let sampleMovieQueries = ["Магическая битва", "Атака титанов", "Интерстеллар", "Дюна", "Наруто"]
 
 struct TrackerSearchView: View {
     @Environment(TorrentStore.self) private var store

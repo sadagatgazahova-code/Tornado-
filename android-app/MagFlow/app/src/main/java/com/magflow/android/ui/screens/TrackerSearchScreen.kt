@@ -99,7 +99,7 @@ import com.magflow.android.model.TrackerSource
 import com.magflow.android.viewmodel.MagFlowUiState
 import com.magflow.android.viewmodel.TorrentViewModel
 
-private val SampleMovieQueries = listOf("Интерстеллар", "Дюна", "Матрица", "Оппенгеймер")
+private val SampleMovieQueries = listOf("Магическая битва", "Атака титанов", "Интерстеллар", "Дюна", "Наруто")
 
 private data class CatalogCategory(
     val label: String,
@@ -107,15 +107,16 @@ private data class CatalogCategory(
 )
 
 private val CatalogCategories = listOf(
-    CatalogCategory("Популярное", "2025 1080p"),
-    CatalogCategory("Новинки", "2024 WEB-DL"),
-    CatalogCategory("Боевики", "Боевик 1080p"),
-    CatalogCategory("Фантастика", "Фантастика 1080p"),
-    CatalogCategory("Комедии", "Комедия 1080p"),
-    CatalogCategory("Аниме", "Аниме 1080p"),
-    CatalogCategory("Сериалы", "Сезон 1080p"),
-    CatalogCategory("Мультфильмы", "Мультфильм 1080p"),
-    CatalogCategory("4K UHD", "2160p HDR")
+    CatalogCategory("Популярное", "2025"),
+    CatalogCategory("Аниме", "Аниме"),
+    CatalogCategory("AniLiberty", "AniLibria"),
+    CatalogCategory("Сериалы", "Сезон"),
+    CatalogCategory("Новинки", "2024"),
+    CatalogCategory("Боевики", "Боевик"),
+    CatalogCategory("Фантастика", "Фантастика"),
+    CatalogCategory("Комедии", "Комедия"),
+    CatalogCategory("Мультфильмы", "Мультфильм"),
+    CatalogCategory("4K UHD", "2160p")
 )
 
 @OptIn(ExperimentalMaterial3Api::class)

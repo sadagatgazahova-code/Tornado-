@@ -346,7 +346,10 @@ object TrackerPresets {
         ignoreUnknownKeys = true
     }
 
+    const val CURRENT_PRESETS_VERSION = 2
+
     fun defaultSources(): List<TrackerSource> = listOf(
+        // RU Cinema & General (live-verified on jr.maxvol.pro)
         TrackerSource(
             id = "preset-rutracker-jacred",
             name = "RuTracker",
@@ -388,12 +391,112 @@ object TrackerPresets {
             enabled = true
         ),
         TrackerSource(
+            id = "preset-bitru-jacred",
+            name = "BitRu",
+            kind = TrackerKind.JACRED,
+            url = "https://jr.maxvol.pro",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=bitru",
+            trackerFilter = "bitru",
+            badge = "RU",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-megapeer-jacred",
+            name = "MegaPeer",
+            kind = TrackerKind.JACRED,
+            url = "https://jr.maxvol.pro",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=megapeer",
+            trackerFilter = "megapeer",
+            badge = "RU",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-torrentby-jacred",
+            name = "TorrentBy",
+            kind = TrackerKind.JACRED,
+            url = "https://jr.maxvol.pro",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=torrentby",
+            trackerFilter = "torrentby",
+            badge = "RU",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-selezen-jacred",
+            name = "Selezen",
+            kind = TrackerKind.JACRED,
+            url = "https://jr.maxvol.pro",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=selezen",
+            trackerFilter = "selezen",
+            badge = "4K",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-lostfilm-jacred",
+            name = "LostFilm",
+            kind = TrackerKind.JACRED,
+            url = "https://jr.maxvol.pro",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=lostfilm",
+            trackerFilter = "lostfilm",
+            badge = "Сериалы",
+            enabled = true
+        ),
+        // Anime Trackers (RU Dubs + Global Subs/Dubs — all live-verified)
+        TrackerSource(
+            id = "preset-aniliberty-jacred",
+            name = "AniLiberty (AniLibria)",
+            kind = TrackerKind.JACRED,
+            url = "https://jr.maxvol.pro",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=aniliberty",
+            trackerFilter = "aniliberty",
+            badge = "Аниме",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-animelayer-jacred",
+            name = "AnimeLayer",
+            kind = TrackerKind.JACRED,
+            url = "https://jr.maxvol.pro",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=animelayer",
+            trackerFilter = "animelayer",
+            badge = "Аниме",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-anidub-jacred",
+            name = "AniDub",
+            kind = TrackerKind.JACRED,
+            url = "https://jr.maxvol.pro",
+            searchPath = "/api/v1.0/torrents?search={query}&tracker=anidub",
+            trackerFilter = "anidub",
+            badge = "Аниме",
+            enabled = true
+        ),
+        TrackerSource(
+            id = "preset-nyaa-rss",
+            name = "Nyaa.si",
+            kind = TrackerKind.TORZNAB,
+            url = "https://nyaa.si",
+            searchPath = "/?page=rss&c=1_0&q={query}",
+            badge = "Аниме",
+            enabled = true
+        ),
+        // Global 4K / EN Movies & General (independent of JacRed)
+        TrackerSource(
+            id = "preset-yts-accel",
+            name = "YTS",
+            kind = TrackerKind.YTS,
+            url = "https://movies-api.accel.li",
+            searchPath = "/api/v2/list_movies.json?query_term={query}&sort_by=seeds&limit=25",
+            badge = "4K/EN",
+            enabled = true
+        ),
+        TrackerSource(
             id = "preset-apibay-en",
             name = "PirateBay",
             kind = TrackerKind.JSON_API,
             url = "https://apibay.org",
             searchPath = "/q.php?q={query}",
-            badge = "4K/EN",
+            badge = "EN",
             titleField = "name",
             magnetField = "magnet",
             sizeField = "size",
@@ -403,36 +506,73 @@ object TrackerPresets {
         )
     )
 
-    /** Automatically upgrades broken legacy preset hosts saved in older app builds. */
-    fun migrateLegacySources(saved: List<TrackerSource>): List<TrackerSource> =
-        saved.map { src ->
+    /** Automatically upgrades broken legacy preset hosts and merges newly added verified presets once. */
+    fun migrateLegacySources(saved: List<TrackerSource>, savedVersion: Int = CURRENT_PRESETS_VERSION): List<TrackerSource> {
+        val upgraded = saved.map { src ->
             when {
                 src.url.contains("jacred.xyz", ignoreCase = true) ->
                     src.copy(url = "https://jr.maxvol.pro")
+                src.searchPath.contains("tracker=anilibria", ignoreCase = true) ->
+                    src.copy(
+                        name = "AniLiberty (AniLibria)",
+                        searchPath = src.searchPath.replace("tracker=anilibria", "tracker=aniliberty", ignoreCase = true),
+                        trackerFilter = "aniliberty"
+                    )
                 src.id == "preset-yts-api" && src.url.contains("yts.mx", ignoreCase = true) ->
-                    TrackerSource(
-                        id = "preset-apibay-en",
-                        name = "PirateBay",
-                        kind = TrackerKind.JSON_API,
-                        url = "https://apibay.org",
-                        searchPath = "/q.php?q={query}",
-                        badge = "4K/EN",
-                        titleField = "name",
-                        magnetField = "magnet",
-                        sizeField = "size",
-                        seedersField = "seeders",
-                        leechersField = "leechers",
-                        enabled = src.enabled
+                    src.copy(
+                        id = "preset-yts-accel",
+                        name = "YTS",
+                        kind = TrackerKind.YTS,
+                        url = "https://movies-api.accel.li",
+                        searchPath = "/api/v2/list_movies.json?query_term={query}&sort_by=seeds&limit=25",
+                        badge = "4K/EN"
                     )
                 else -> src
             }
         }
+        if (savedVersion >= CURRENT_PRESETS_VERSION) return upgraded
+        val existingIds = upgraded.map { it.id }.toSet()
+        val missingDefaults = defaultSources().filter { it.id !in existingIds }
+        return upgraded + missingDefaults
+    }
 
     val templates: List<Pair<String, String>> = listOf(
-        "RuTracker + Rutor + NNM" to """
+        "Аниме-набор" to """
+            [
+              {
+                "name": "AniLiberty (AniLibria)",
+                "type": "jacred",
+                "url": "https://jr.maxvol.pro",
+                "searchPath": "/api/v1.0/torrents?search={query}&tracker=aniliberty",
+                "badge": "Аниме"
+              },
+              {
+                "name": "AnimeLayer",
+                "type": "jacred",
+                "url": "https://jr.maxvol.pro",
+                "searchPath": "/api/v1.0/torrents?search={query}&tracker=animelayer",
+                "badge": "Аниме"
+              },
+              {
+                "name": "AniDub",
+                "type": "jacred",
+                "url": "https://jr.maxvol.pro",
+                "searchPath": "/api/v1.0/torrents?search={query}&tracker=anidub",
+                "badge": "Аниме"
+              },
+              {
+                "name": "Nyaa.si",
+                "type": "torznab",
+                "url": "https://nyaa.si",
+                "searchPath": "/?page=rss&c=1_0&q={query}",
+                "badge": "Аниме"
+              }
+            ]
+        """.trimIndent(),
+        "Все RU трекеры" to """
             {
               "host": "https://jr.maxvol.pro",
-              "trackers": ["rutracker", "rutor", "nnmclub", "kinozal", "megapeer", "bitru"]
+              "trackers": ["rutracker", "rutor", "nnmclub", "kinozal", "bitru", "megapeer", "torrentby", "selezen", "lostfilm", "aniliberty", "animelayer", "anidub"]
             }
         """.trimIndent(),
         "Jackett / Prowlarr" to """
@@ -450,16 +590,6 @@ object TrackerPresets {
               "type": "html",
               "url": "https://rutor.info",
               "searchPath": "/search/0/0/100/2/{query}",
-              "badge": "RU"
-            }
-        """.trimIndent(),
-        "RuTracker (Cookie)" to """
-            {
-              "name": "RuTracker Cookie",
-              "type": "html",
-              "url": "https://rutracker.org",
-              "searchPath": "/forum/tracker.php?nm={query}",
-              "cookie": "bb_session=ВСТАВЬТЕ_СВОЮ_COOKIE",
               "badge": "RU"
             }
         """.trimIndent(),
@@ -559,7 +689,7 @@ object TrackerJsonParser {
         explicitType: String?
     ): TrackerSource {
         val cleanHost = host.trim().trimEnd('/')
-        val lower = slug.lowercase()
+        val lower = slug.lowercase().let { if (it == "anilibria") "aniliberty" else it }
         val niceName = when (lower) {
             "rutracker" -> "RuTracker"
             "rutor" -> "Rutor"
@@ -567,10 +697,17 @@ object TrackerJsonParser {
             "kinozal" -> "Kinozal"
             "megapeer" -> "MegaPeer"
             "bitru" -> "BitRu"
+            "torrentby" -> "TorrentBy"
             "toloka" -> "Toloka"
             "selezen" -> "Selezen"
             "lostfilm" -> "LostFilm"
-            "anilibria" -> "AniLibria"
+            "aniliberty" -> "AniLiberty (AniLibria)"
+            "animelayer" -> "AnimeLayer"
+            "anidub" -> "AniDub"
+            "anifilm" -> "AniFilm"
+            "nyaa" -> "Nyaa.si"
+            "korsars" -> "Korsars"
+            "ultradox" -> "UltraDox"
             "1337x" -> "1337x"
             "all" -> "Все трекеры"
             else -> slug.replaceFirstChar { it.uppercase() }
@@ -587,6 +724,13 @@ object TrackerJsonParser {
                 if (apiKey.isNotBlank()) "$base&apikey={apikey}" else base
             }
         }
+        val badge = when (lower) {
+            "aniliberty", "animelayer", "anidub", "anifilm", "nyaa" -> "Аниме"
+            "lostfilm" -> "Сериалы"
+            "selezen" -> "4K"
+            "1337x", "yts", "rarbg" -> "EN"
+            else -> "RU"
+        }
         return TrackerSource(
             name = niceName,
             kind = kind,
@@ -597,7 +741,7 @@ object TrackerJsonParser {
             cookie = cookie,
             headers = headers,
             enabled = true,
-            badge = if (lower in setOf("1337x", "yts", "nyaa", "rarbg")) "EN" else "RU"
+            badge = badge
         )
     }
 

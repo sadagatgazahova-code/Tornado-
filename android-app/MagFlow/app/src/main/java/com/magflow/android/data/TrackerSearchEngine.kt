@@ -199,7 +199,7 @@ class TrackerSearchEngine {
             var magnet = obj.str(source.magnetField, "magnet", "MagnetUri", "magnetUri", "magnet_uri", "magnetLink", "link", "Link")
                 .orEmpty()
             if (magnet.isBlank()) {
-                val hash = obj.str("info_hash", "infoHash", "hash", "btih")
+                val hash = obj.str("info_hash", "infoHash", "infohash", "hash", "btih")
                 if (!hash.isNullOrBlank() && !hash.all { it == '0' }) {
                     magnet = buildMagnetFromHash(hash, title)
                 }
@@ -263,18 +263,26 @@ class TrackerSearchEngine {
                 if (enc.startsWith("magnet:", ignoreCase = true)) magnet = enc
             }
             if (magnet.isBlank()) {
-                val hash = attrs["infohash"]
+                val hash = attrs["infohash"] ?: extractXmlTag(block, "nyaa:infoHash")
                 if (!hash.isNullOrBlank()) magnet = buildMagnetFromHash(hash, title)
             }
             magnet = decodeHtmlEntities(magnet)
             if (!magnet.startsWith("magnet:", ignoreCase = true)) continue
 
+            val nyaaSizeText = extractXmlTag(block, "nyaa:size").orEmpty()
+            val nyaaSizeMatch = if (nyaaSizeText.isNotBlank()) {
+                Regex("(\\d+(?:[.,]\\d+)?)\\s*(TB|GB|MB|KB|ТБ|ГБ|МБ|КБ|GiB|MiB|KiB)", RegexOption.IGNORE_CASE).find(nyaaSizeText)
+            } else null
             val sizeBytes = extractXmlTag(block, "size")?.toLongOrNull()
                 ?: attrs["size"]?.toLongOrNull()
+                ?: nyaaSizeMatch?.let { parseHumanSize(it.groupValues[1], it.groupValues[2]) }
                 ?: 0L
-            val seeders = attrs["seeders"]?.toIntOrNull() ?: 0
+            val seeders = attrs["seeders"]?.toIntOrNull()
+                ?: extractXmlTag(block, "nyaa:seeders")?.toIntOrNull()
+                ?: 0
             val peers = attrs["peers"]?.toIntOrNull() ?: 0
-            val leechers = (peers - seeders).coerceAtLeast(0)
+            val leechers = extractXmlTag(block, "nyaa:leechers")?.toIntOrNull()
+                ?: (peers - seeders).coerceAtLeast(0)
             val indexer = extractXmlTag(block, "jackettindexer") ?: source.name
 
             out.add(
@@ -282,6 +290,7 @@ class TrackerSearchEngine {
                     title = title,
                     magnetUri = magnet,
                     sizeBytes = sizeBytes,
+                    sizeLabel = nyaaSizeText,
                     seeders = seeders,
                     leechers = leechers,
                     trackerName = decodeHtmlEntities(indexer),
@@ -400,7 +409,7 @@ class TrackerSearchEngine {
             "TB", "ТБ" -> 1024.0 * 1024 * 1024 * 1024
             "GB", "ГБ", "GIB" -> 1024.0 * 1024 * 1024
             "MB", "МБ", "MIB" -> 1024.0 * 1024
-            "KB", "КБ" -> 1024.0
+            "KB", "КБ", "KIB" -> 1024.0
             else -> 1.0
         }
         return (value * mult).toLong()

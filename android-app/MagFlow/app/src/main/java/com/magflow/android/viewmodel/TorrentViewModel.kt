@@ -137,11 +137,12 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
             ?: profiles.first().id
 
         val trackersJson = prefs.getString("tracker_sources", null)
+        val savedPresetsVersion = prefs.getInt("tracker_presets_version", 1)
         val loadedTrackers = if (trackersJson != null) {
             runCatching { json.decodeFromString<List<TrackerSource>>(trackersJson) }.getOrNull()
         } else null
         val trackers = if (!loadedTrackers.isNullOrEmpty()) {
-            TrackerPresets.migrateLegacySources(loadedTrackers)
+            TrackerPresets.migrateLegacySources(loadedTrackers, savedPresetsVersion)
         } else {
             TrackerPresets.defaultSources()
         }
@@ -162,6 +163,7 @@ class TorrentViewModel(application: Application) : AndroidViewModel(application)
     private fun persistTrackerSources() {
         prefs.edit()
             .putString("tracker_sources", json.encodeToString(_uiState.value.trackerSources))
+            .putInt("tracker_presets_version", TrackerPresets.CURRENT_PRESETS_VERSION)
             .apply()
     }
 

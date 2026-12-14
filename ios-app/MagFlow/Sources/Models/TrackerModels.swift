@@ -364,8 +364,11 @@ struct TrackerTemplate: Identifiable {
 }
 
 enum TrackerPresets {
+    static let currentPresetsVersion = 2
+
     static func defaultSources() -> [TrackerSource] {
         [
+            // RU Cinema & General (live-verified on jr.maxvol.pro)
             TrackerSource(
                 id: "preset-rutracker-jacred",
                 name: "RuTracker",
@@ -403,12 +406,102 @@ enum TrackerPresets {
                 badge: "RU"
             ),
             TrackerSource(
+                id: "preset-bitru-jacred",
+                name: "BitRu",
+                kind: .jacred,
+                url: "https://jr.maxvol.pro",
+                searchPath: "/api/v1.0/torrents?search={query}&tracker=bitru",
+                trackerFilter: "bitru",
+                badge: "RU"
+            ),
+            TrackerSource(
+                id: "preset-megapeer-jacred",
+                name: "MegaPeer",
+                kind: .jacred,
+                url: "https://jr.maxvol.pro",
+                searchPath: "/api/v1.0/torrents?search={query}&tracker=megapeer",
+                trackerFilter: "megapeer",
+                badge: "RU"
+            ),
+            TrackerSource(
+                id: "preset-torrentby-jacred",
+                name: "TorrentBy",
+                kind: .jacred,
+                url: "https://jr.maxvol.pro",
+                searchPath: "/api/v1.0/torrents?search={query}&tracker=torrentby",
+                trackerFilter: "torrentby",
+                badge: "RU"
+            ),
+            TrackerSource(
+                id: "preset-selezen-jacred",
+                name: "Selezen",
+                kind: .jacred,
+                url: "https://jr.maxvol.pro",
+                searchPath: "/api/v1.0/torrents?search={query}&tracker=selezen",
+                trackerFilter: "selezen",
+                badge: "4K"
+            ),
+            TrackerSource(
+                id: "preset-lostfilm-jacred",
+                name: "LostFilm",
+                kind: .jacred,
+                url: "https://jr.maxvol.pro",
+                searchPath: "/api/v1.0/torrents?search={query}&tracker=lostfilm",
+                trackerFilter: "lostfilm",
+                badge: "Сериалы"
+            ),
+            // Anime Trackers (RU Dubs + Global Subs/Dubs — all live-verified)
+            TrackerSource(
+                id: "preset-aniliberty-jacred",
+                name: "AniLiberty (AniLibria)",
+                kind: .jacred,
+                url: "https://jr.maxvol.pro",
+                searchPath: "/api/v1.0/torrents?search={query}&tracker=aniliberty",
+                trackerFilter: "aniliberty",
+                badge: "Аниме"
+            ),
+            TrackerSource(
+                id: "preset-animelayer-jacred",
+                name: "AnimeLayer",
+                kind: .jacred,
+                url: "https://jr.maxvol.pro",
+                searchPath: "/api/v1.0/torrents?search={query}&tracker=animelayer",
+                trackerFilter: "animelayer",
+                badge: "Аниме"
+            ),
+            TrackerSource(
+                id: "preset-anidub-jacred",
+                name: "AniDub",
+                kind: .jacred,
+                url: "https://jr.maxvol.pro",
+                searchPath: "/api/v1.0/torrents?search={query}&tracker=anidub",
+                trackerFilter: "anidub",
+                badge: "Аниме"
+            ),
+            TrackerSource(
+                id: "preset-nyaa-rss",
+                name: "Nyaa.si",
+                kind: .torznab,
+                url: "https://nyaa.si",
+                searchPath: "/?page=rss&c=1_0&q={query}",
+                badge: "Аниме"
+            ),
+            // Global 4K / EN Movies & General (independent of JacRed)
+            TrackerSource(
+                id: "preset-yts-accel",
+                name: "YTS",
+                kind: .yts,
+                url: "https://movies-api.accel.li",
+                searchPath: "/api/v2/list_movies.json?query_term={query}&sort_by=seeds&limit=25",
+                badge: "4K/EN"
+            ),
+            TrackerSource(
                 id: "preset-apibay-en",
                 name: "PirateBay",
                 kind: .jsonApi,
                 url: "https://apibay.org",
                 searchPath: "/q.php?q={query}",
-                badge: "4K/EN",
+                badge: "EN",
                 titleField: "name",
                 magnetField: "magnet",
                 sizeField: "size",
@@ -418,41 +511,85 @@ enum TrackerPresets {
         ]
     }
 
-    static func migrateLegacySources(_ saved: [TrackerSource]) -> [TrackerSource] {
-        saved.map { src in
+    static func migrateLegacySources(_ saved: [TrackerSource], savedVersion: Int = currentPresetsVersion) -> [TrackerSource] {
+        let upgraded = saved.map { src -> TrackerSource in
             if src.url.localizedCaseInsensitiveContains("jacred.xyz") {
                 var updated = src
                 updated.url = "https://jr.maxvol.pro"
                 return updated
             }
+            if src.searchPath.localizedCaseInsensitiveContains("tracker=anilibria") {
+                var updated = src
+                updated.name = "AniLiberty (AniLibria)"
+                updated.searchPath = src.searchPath.replacingOccurrences(of: "tracker=anilibria", with: "tracker=aniliberty", options: .caseInsensitive)
+                updated.trackerFilter = "aniliberty"
+                return updated
+            }
             if src.id == "preset-yts-api" && src.url.localizedCaseInsensitiveContains("yts.mx") {
                 return TrackerSource(
-                    id: "preset-apibay-en",
-                    name: "PirateBay",
-                    kind: .jsonApi,
-                    url: "https://apibay.org",
-                    searchPath: "/q.php?q={query}",
+                    id: "preset-yts-accel",
+                    name: "YTS",
+                    kind: .yts,
+                    url: "https://movies-api.accel.li",
+                    searchPath: "/api/v2/list_movies.json?query_term={query}&sort_by=seeds&limit=25",
                     enabled: src.enabled,
-                    badge: "4K/EN",
-                    titleField: "name",
-                    magnetField: "magnet",
-                    sizeField: "size",
-                    seedersField: "seeders",
-                    leechersField: "leechers"
+                    badge: "4K/EN"
                 )
             }
             return src
         }
+        if savedVersion >= currentPresetsVersion {
+            return upgraded
+        }
+        let existingIds = Set(upgraded.map(\.id))
+        let missing = defaultSources().filter { !existingIds.contains($0.id) }
+        return upgraded + missing
     }
 
     static let templates: [TrackerTemplate] = [
         TrackerTemplate(
+            id: "anime-bundle",
+            title: "Аниме-набор",
+            json: """
+            [
+              {
+                "name": "AniLiberty (AniLibria)",
+                "type": "jacred",
+                "url": "https://jr.maxvol.pro",
+                "searchPath": "/api/v1.0/torrents?search={query}&tracker=aniliberty",
+                "badge": "Аниме"
+              },
+              {
+                "name": "AnimeLayer",
+                "type": "jacred",
+                "url": "https://jr.maxvol.pro",
+                "searchPath": "/api/v1.0/torrents?search={query}&tracker=animelayer",
+                "badge": "Аниме"
+              },
+              {
+                "name": "AniDub",
+                "type": "jacred",
+                "url": "https://jr.maxvol.pro",
+                "searchPath": "/api/v1.0/torrents?search={query}&tracker=anidub",
+                "badge": "Аниме"
+              },
+              {
+                "name": "Nyaa.si",
+                "type": "torznab",
+                "url": "https://nyaa.si",
+                "searchPath": "/?page=rss&c=1_0&q={query}",
+                "badge": "Аниме"
+              }
+            ]
+            """
+        ),
+        TrackerTemplate(
             id: "jacred-bundle",
-            title: "RuTracker + Rutor + NNM",
+            title: "Все RU трекеры",
             json: """
             {
               "host": "https://jr.maxvol.pro",
-              "trackers": ["rutracker", "rutor", "nnmclub", "kinozal", "megapeer", "bitru"]
+              "trackers": ["rutracker", "rutor", "nnmclub", "kinozal", "bitru", "megapeer", "torrentby", "selezen", "lostfilm", "aniliberty", "animelayer", "anidub"]
             }
             """
         ),
@@ -478,20 +615,6 @@ enum TrackerPresets {
               "type": "html",
               "url": "https://rutor.info",
               "searchPath": "/search/0/0/100/2/{query}",
-              "badge": "RU"
-            }
-            """
-        ),
-        TrackerTemplate(
-            id: "rutracker-cookie",
-            title: "RuTracker (Cookie)",
-            json: """
-            {
-              "name": "RuTracker Cookie",
-              "type": "html",
-              "url": "https://rutracker.org",
-              "searchPath": "/forum/tracker.php?nm={query}",
-              "cookie": "bb_session=ВСТАВЬТЕ_СВОЮ_COOKIE",
               "badge": "RU"
             }
             """
@@ -607,7 +730,8 @@ enum TrackerJsonParser {
         explicitType: String?
     ) -> TrackerSource {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let lower = slug.lowercased()
+        let rawLower = slug.lowercased()
+        let lower = rawLower == "anilibria" ? "aniliberty" : rawLower
         let niceName: String
         switch lower {
         case "rutracker": niceName = "RuTracker"
@@ -616,10 +740,15 @@ enum TrackerJsonParser {
         case "kinozal": niceName = "Kinozal"
         case "megapeer": niceName = "MegaPeer"
         case "bitru": niceName = "BitRu"
+        case "torrentby": niceName = "TorrentBy"
         case "toloka": niceName = "Toloka"
         case "selezen": niceName = "Selezen"
         case "lostfilm": niceName = "LostFilm"
-        case "anilibria": niceName = "AniLibria"
+        case "aniliberty": niceName = "AniLiberty (AniLibria)"
+        case "animelayer": niceName = "AnimeLayer"
+        case "anidub": niceName = "AniDub"
+        case "anifilm": niceName = "AniFilm"
+        case "nyaa": niceName = "Nyaa.si"
         case "1337x": niceName = "1337x"
         case "all": niceName = "Все трекеры"
         default: niceName = slug.prefix(1).uppercased() + slug.dropFirst()
@@ -641,7 +770,19 @@ enum TrackerJsonParser {
             searchPath = apiKey.isEmpty ? base : "\(base)&apikey={apikey}"
         }
 
-        let badge = ["1337x", "yts", "nyaa", "rarbg"].contains(lower) ? "EN" : "RU"
+        let badge: String
+        switch lower {
+        case "aniliberty", "animelayer", "anidub", "anifilm", "nyaa":
+            badge = "Аниме"
+        case "lostfilm":
+            badge = "Сериалы"
+        case "selezen":
+            badge = "4K"
+        case "1337x", "yts", "rarbg":
+            badge = "EN"
+        default:
+            badge = "RU"
+        }
         return TrackerSource(
             name: niceName,
             kind: kind,

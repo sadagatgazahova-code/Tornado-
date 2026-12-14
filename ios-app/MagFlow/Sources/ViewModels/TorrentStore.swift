@@ -456,12 +456,14 @@ final class TorrentStore {
     // MARK: - Tracker Search & JSON Import ("Paste JSON & Go")
 
     private func loadTrackerSources() {
+        let savedVersion = UserDefaults.standard.integer(forKey: "tracker.presets.version")
         if let data = UserDefaults.standard.data(forKey: "tracker.sources"),
            let decoded = try? JSONDecoder().decode([TrackerSource].self, from: data),
            !decoded.isEmpty {
-            let migrated = TrackerPresets.migrateLegacySources(decoded)
+            let effectiveVersion = savedVersion > 0 ? savedVersion : 1
+            let migrated = TrackerPresets.migrateLegacySources(decoded, savedVersion: effectiveVersion)
             trackerSources = migrated
-            if migrated != decoded {
+            if migrated != decoded || effectiveVersion < TrackerPresets.currentPresetsVersion {
                 saveTrackerSources()
             }
         } else {
@@ -473,6 +475,7 @@ final class TorrentStore {
     private func saveTrackerSources() {
         if let data = try? JSONEncoder().encode(trackerSources) {
             UserDefaults.standard.set(data, forKey: "tracker.sources")
+            UserDefaults.standard.set(TrackerPresets.currentPresetsVersion, forKey: "tracker.presets.version")
         }
     }
 
