@@ -47,12 +47,10 @@
 		<string>fetch</string>
 		<string>processing</string>
 	</array>
-	<!-- Allow direct HTTP connections to home/LAN/VPS Rust servers -->
+	<!-- Allow HTTP/WS connections to remote VPS and LAN servers -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
-		<true/>
-		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>

@@ -18,7 +18,7 @@ struct ContentView: View {
 
                 TrackerSearchView()
                     .tabItem {
-                        Label("Кино", systemImage: "film.stack.fill")
+                        Label("Каталог", systemImage: "film.stack.fill")
                     }
                     .tag(1)
 

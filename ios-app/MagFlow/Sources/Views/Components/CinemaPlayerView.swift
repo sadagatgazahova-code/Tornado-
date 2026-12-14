@@ -3,7 +3,7 @@ import AVKit
 import SwiftUI
 import UIKit
 
-private let ytRed = Color(red: 1.0, green: 0.0, blue: 0.2)
+private let playerAccent = Color(red: 0.68, green: 0.78, blue: 1.0)
 
 // MARK: - Native AVPlayerLayer Surface
 
@@ -37,7 +37,7 @@ private struct AirPlayRouteButton: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.tintColor = .white
-        picker.activeTintColor = UIColor(red: 1.0, green: 0.0, blue: 0.2, alpha: 1)
+        picker.activeTintColor = UIColor(red: 0.68, green: 0.78, blue: 1.0, alpha: 1)
         picker.prioritizesVideoDevices = true
         return picker
     }
@@ -281,7 +281,7 @@ struct CinemaPlayerView: View {
                             Image(systemName: "sun.max.fill")
                                 .foregroundStyle(.white)
                             ProgressView(value: b)
-                                .tint(ytRed)
+                                .tint(playerAccent)
                                 .frame(width: 96)
                             Text("\(Int(b * 100))%")
                                 .font(.caption.monospacedDigit().weight(.semibold))
@@ -300,9 +300,9 @@ struct CinemaPlayerView: View {
                     VStack {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("Stats for Nerds")
+                                Text("Статистика потока")
                                     .font(.caption2.weight(.bold))
-                                    .foregroundStyle(ytRed)
+                                    .foregroundStyle(playerAccent)
                                 Text("Видео: \(videoSizeText) \(videoFpsText)")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.white)
@@ -331,7 +331,7 @@ struct CinemaPlayerView: View {
                     VStack(spacing: 10) {
                         ProgressView()
                             .progressViewStyle(.circular)
-                            .tint(ytRed)
+                            .tint(playerAccent)
                             .scaleEffect(1.35)
                             .padding(18)
                             .background(.black.opacity(0.65), in: Circle())
@@ -566,7 +566,7 @@ struct CinemaPlayerView: View {
                     showSettingsSheet = true
                 } label: {
                     Image(systemName: "captions.bubble.fill")
-                        .foregroundStyle(selectedSubtitleOption != nil ? ytRed : .white)
+                        .foregroundStyle(selectedSubtitleOption != nil ? playerAccent : .white)
                         .padding(6)
                 }
 
@@ -718,7 +718,7 @@ struct CinemaPlayerView: View {
                                 }
                             }
                         )
-                        .tint(ytRed)
+                        .tint(playerAccent)
                     }
 
                     Button {
@@ -739,7 +739,7 @@ struct CinemaPlayerView: View {
 
                         Button { isLoopEnabled.toggle() } label: {
                             Image(systemName: "repeat")
-                                .foregroundStyle(isLoopEnabled ? ytRed : .white.opacity(0.88))
+                                .foregroundStyle(isLoopEnabled ? playerAccent : .white.opacity(0.88))
                         }
 
                         Button {

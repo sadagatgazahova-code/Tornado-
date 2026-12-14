@@ -19,8 +19,6 @@ targets:
     sources:
       - path: Sources
       - path: Resources
-    info:
-      path: Info.plist
     settings:
       base:
         INFOPLIST_FILE: Info.plist

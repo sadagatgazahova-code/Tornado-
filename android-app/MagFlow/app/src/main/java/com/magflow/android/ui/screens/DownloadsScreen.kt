@@ -113,10 +113,13 @@ fun DownloadsScreen(
         }
     }
 
+    val colorScheme = MaterialTheme.colorScheme
+
     Scaffold(
+        containerColor = colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("MagFlow Relay", fontWeight = FontWeight.SemiBold) },
+                title = { Text("Загрузки", style = MaterialTheme.typography.titleLarge) },
                 actions = {
                     Box {
                         IconButton(onClick = { showSortMenu = true }) {
@@ -149,7 +152,11 @@ fun DownloadsScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { viewModel.openAddSheet() }) {
+            FloatingActionButton(
+                onClick = { viewModel.openAddSheet() },
+                containerColor = colorScheme.primaryContainer,
+                contentColor = colorScheme.onPrimaryContainer
+            ) {
                 Icon(Icons.Rounded.Add, contentDescription = "Добавить Magnet")
             }
         }
@@ -161,39 +168,39 @@ fun DownloadsScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Live Zero-Disk Server Connection & RAM Relay Telemetry Card
+            // Server Connection & Relay Card
             item {
                 Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = colorScheme.surfaceContainerLow)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 modifier = Modifier
-                                    .size(9.dp)
+                                    .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(if (state.isConnected) Color(0xFF16A34A) else Color(0xFFEA580C))
+                                    .background(if (state.isConnected) colorScheme.tertiary else colorScheme.error)
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = if (state.isConnected) (state.activeProfile?.name ?: "Подключено") else "Нет связи",
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            Icon(Icons.Rounded.ArrowDownward, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                            Icon(Icons.Rounded.ArrowDownward, null, modifier = Modifier.size(14.dp), tint = colorScheme.primary)
                             Text(
                                 text = Formatters.speed(state.totalDownloadBps),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary
+                                color = colorScheme.primary
                             )
                             Spacer(Modifier.width(10.dp))
                             Icon(Icons.Rounded.ArrowUpward, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -328,7 +335,7 @@ fun DownloadsScreen(
                     placeholder = { Text("Поиск торрентов") },
                     leadingIcon = { Icon(Icons.Rounded.Search, null) },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(28.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(8.dp))
@@ -361,13 +368,13 @@ fun DownloadsScreen(
                             )
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                if (state.torrents.isEmpty()) "Zero-Disk Relay готов" else "Ничего не найдено",
+                                if (state.torrents.isEmpty()) "Очередь пуста" else "Ничего не найдено",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Medium
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "Нажмите «+», чтобы добавить Magnet или .torrent — сервер не занимает диск и сразу передаёт или стримит файлы прямо на ваш телефон.",
+                                "Нажмите «+», чтобы добавить Magnet или .torrent — сервер сразу передаёт или стримит файлы прямо на ваш телефон.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 24.dp)
@@ -400,37 +407,38 @@ private fun TorrentCard(
     onPullToPhone: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val colorScheme = MaterialTheme.colorScheme
     val accent = when (torrent.status) {
-        "ready", "seeding" -> Color(0xFF16A34A)
-        "streaming", "downloading" -> MaterialTheme.colorScheme.primary
-        "paused" -> Color(0xFFEA580C)
-        "error" -> MaterialTheme.colorScheme.error
-        else -> MaterialTheme.colorScheme.tertiary
+        "ready", "seeding" -> colorScheme.tertiary
+        "streaming", "downloading" -> colorScheme.primary
+        "paused" -> colorScheme.onSurfaceVariant
+        "error" -> colorScheme.error
+        else -> colorScheme.secondary
     }
 
     Card(
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = colorScheme.surfaceContainerLow),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.Top) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = torrent.name,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.titleMedium,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(Modifier.height(2.dp))
+                    Spacer(Modifier.height(3.dp))
                     Text(
                         text = buildString {
                             append(torrent.statusTitleRu)
-                            if (torrent.activeStreams > 0) append(" • ${torrent.activeStreams} поток.")
+                            if (torrent.activeStreams > 0) append(" · ${torrent.activeStreams} поток.")
                         },
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelMedium,
                         color = accent
                     )
                 }
@@ -438,19 +446,18 @@ private fun TorrentCard(
                     Spacer(Modifier.width(8.dp))
                     FilledTonalButton(
                         onClick = onPullToPhone,
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = Color(0xFF10B981).copy(alpha = 0.16f),
-                            contentColor = Color(0xFF34D399)
+                            containerColor = colorScheme.tertiaryContainer,
+                            contentColor = colorScheme.onTertiaryContainer
                         )
                     ) {
                         Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(5.dp))
                         Text(
-                            "На телефон",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
+                            "Скачать",
+                            style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
                             softWrap = false
                         )

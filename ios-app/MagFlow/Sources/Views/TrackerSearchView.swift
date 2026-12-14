@@ -105,13 +105,13 @@ struct TrackerSearchView: View {
                                         Text(tag)
                                             .font(.caption.weight(.semibold))
                                             .lineLimit(1)
-                                            .padding(.horizontal, 10)
+                                            .padding(.horizontal, 12)
                                             .padding(.vertical, 6)
                                             .background(
-                                                qualityFilter == tag ? Color.blue : Color.secondary.opacity(0.14),
-                                                in: RoundedRectangle(cornerRadius: 9)
+                                                qualityFilter == tag ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12),
+                                                in: Capsule()
                                             )
-                                            .foregroundStyle(qualityFilter == tag ? .white : .primary)
+                                            .foregroundStyle(qualityFilter == tag ? Color.accentColor : .primary)
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -177,8 +177,8 @@ struct TrackerSearchView: View {
                         HStack(spacing: 12) {
                             ProgressView()
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Запускаем кинотеатр...")
-                                    .font(.subheadline.weight(.bold))
+                                Text("Подготовка потока")
+                                    .font(.subheadline.weight(.semibold))
                                 Text(prep)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -279,7 +279,7 @@ struct TrackerSearchView: View {
                     }
                 }
             }
-            .navigationTitle("Кино и Трекеры")
+            .navigationTitle("Каталог")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 10) {
@@ -321,74 +321,64 @@ private struct TrackerResultRow: View {
     let onWatchNow: () -> Void
     let onAddOnly: () -> Void
 
+    private var kickerText: String {
+        var parts = Array(item.badges.prefix(3))
+        if !item.trackerName.isEmpty {
+            parts.append(item.trackerName)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    Text(item.trackerName)
-                        .font(.caption2.weight(.bold))
-                        .lineLimit(1)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.blue.opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
-                        .foregroundStyle(.blue)
-
-                    ForEach(item.badges.prefix(4), id: \.self) { badge in
-                        let col: Color = (badge == "4K" || badge == "DV" || badge == "HDR")
-                            ? .orange
-                            : (badge == "1080p" || badge == "HEVC" ? .purple : .secondary)
-                        Text(badge)
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(col.opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
-                            .foregroundStyle(col)
-                    }
-                }
-            }
+            Text(kickerText.isEmpty ? item.trackerName : kickerText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
 
             Text(item.title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(3)
-
-            HStack {
-                Text(item.formattedSize)
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                Spacer()
-                HStack(spacing: 10) {
-                    Label("\(item.seeders)", systemImage: "arrow.up")
-                        .font(.caption.monospacedDigit().weight(.bold))
-                        .foregroundStyle(.green)
-                    if item.leechers > 0 {
-                        Text("Пиры: \(item.leechers)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
 
             HStack(spacing: 8) {
-                Button(action: onWatchNow) {
-                    Label("Смотреть", systemImage: "play.fill")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
+                HStack(spacing: 6) {
+                    Text(item.formattedSize)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Label("\(item.seeders)", systemImage: "arrow.up")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.green)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+
+                Spacer(minLength: 8)
 
                 Button(action: onAddOnly) {
-                    Label("В релей", systemImage: "arrow.down.circle")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
+                    Image(systemName: "arrow.down.circle")
+                        .font(.subheadline)
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel("В релей")
+
+                Button(action: onWatchNow) {
+                    Label("Смотреть", systemImage: "play.fill")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .tint(.accentColor)
                 .controlSize(.small)
             }
         }
         .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onWatchNow()
+        }
     }
 }
 

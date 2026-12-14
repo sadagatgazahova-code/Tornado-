@@ -58,10 +58,10 @@ data class TrackerSource(
 )
 
 enum class StreamSpeedTier(val label: String) {
-    INSTANT("⚡ Быстрый старт"),
-    OPTIMAL("HD Плавно"),
-    HEAVY("⚠️ Тяжёлый поток"),
-    LOW_SEEDS("⏳ Мало сидов")
+    INSTANT("Быстрый старт"),
+    OPTIMAL("Плавный поток"),
+    HEAVY("Крупный файл"),
+    LOW_SEEDS("Мало сидов")
 }
 
 data class TrackerSearchResult(
@@ -286,7 +286,7 @@ fun buildQualityVariants(
             val h = detectResolutionHeight(r.title, r.quality)
             val b = r.badges
             val label = if (extras.any { it.id == r.id }) {
-                "⚡ ${qualityLabelForHeight(h, b)}"
+                "${qualityLabelForHeight(h, b)} · быстрый"
             } else {
                 qualityLabelForHeight(h, b)
             }

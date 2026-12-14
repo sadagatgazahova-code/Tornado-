@@ -144,6 +144,17 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
+      - name: Verify Info.plist ATS configuration
+        working-directory: ios-app/MagFlow
+        run: |
+          APP_PLIST="build/Build/Products/Release-iphoneos/MagFlow.app/Info.plist"
+          plutil -p "$APP_PLIST" | grep -A 5 "NSAppTransportSecurity"
+          /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSAllowsArbitraryLoads" "$APP_PLIST" | grep -iq "true"
+          if /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSAllowsLocalNetworking" "$APP_PLIST" >/dev/null 2>&1; then
+            echo "ERROR: NSAllowsLocalNetworking must not be present alongside NSAllowsArbitraryLoads!"
+            exit 1
+          fi
+
       - name: Package MagFlow-unsigned.ipa
         working-directory: ios-app/MagFlow
         run: |

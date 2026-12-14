@@ -24,7 +24,11 @@ final class APIClient {
     private let decoder = JSONDecoder()
 
     init(baseURLString: String, apiToken: String) {
-        self.baseURLString = baseURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        var normalized = baseURLString.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "/")))
+        if !normalized.isEmpty && !normalized.lowercased().hasPrefix("http://") && !normalized.lowercased().hasPrefix("https://") {
+            normalized = "http://\(normalized)"
+        }
+        self.baseURLString = normalized
         self.apiToken = apiToken
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 20

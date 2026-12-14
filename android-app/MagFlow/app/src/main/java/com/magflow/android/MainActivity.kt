@@ -8,7 +8,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
@@ -17,7 +16,6 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -44,7 +42,6 @@ import com.magflow.android.ui.screens.LocalFilesScreen
 import com.magflow.android.ui.screens.ServerSettingsScreen
 import com.magflow.android.ui.screens.TorrentDetailScreen
 import com.magflow.android.ui.screens.TrackerSearchScreen
-import com.magflow.android.ui.theme.CinemaPalette
 import com.magflow.android.ui.theme.MagFlowTheme
 import com.magflow.android.viewmodel.TorrentViewModel
 
@@ -54,8 +51,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(0xFF0A0C10.toInt()),
-            navigationBarStyle = SystemBarStyle.dark(0xFF12161F.toInt())
+            statusBarStyle = SystemBarStyle.dark(0xFF111318.toInt()),
+            navigationBarStyle = SystemBarStyle.dark(0xFF1D2026.toInt())
         )
         handleIncomingIntent(intent)
 
@@ -102,68 +99,69 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     else -> {
+                        val colorScheme = androidx.compose.material3.MaterialTheme.colorScheme
                         val navColors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = CinemaPalette.AccentBlue,
-                            selectedTextColor = CinemaPalette.TextPrimary,
-                            indicatorColor = CinemaPalette.AccentBlue.copy(alpha = 0.16f),
-                            unselectedIconColor = CinemaPalette.TextSecondary,
-                            unselectedTextColor = CinemaPalette.TextSecondary
+                            selectedIconColor = colorScheme.onSecondaryContainer,
+                            selectedTextColor = colorScheme.onSurface,
+                            indicatorColor = colorScheme.secondaryContainer,
+                            unselectedIconColor = colorScheme.onSurfaceVariant,
+                            unselectedTextColor = colorScheme.onSurfaceVariant
                         )
 
                         Scaffold(
-                            containerColor = CinemaPalette.Background,
+                            containerColor = colorScheme.background,
                             snackbarHost = { SnackbarHost(snackbarHostState) },
                             bottomBar = {
-                                Column {
-                                    HorizontalDivider(thickness = 1.dp, color = CinemaPalette.Border)
-                                    NavigationBar(
-                                        containerColor = CinemaPalette.Surface,
-                                        tonalElevation = 0.dp
-                                    ) {
-                                        NavigationBarItem(
-                                            selected = selectedTab == 0,
-                                            onClick = { selectedTab = 0 },
-                                            colors = navColors,
-                                            icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
-                                            label = { Text("Загрузки", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
-                                        )
-                                        NavigationBarItem(
-                                            selected = selectedTab == 1,
-                                            onClick = { selectedTab = 1 },
-                                            colors = navColors,
-                                            icon = { Icon(Icons.Rounded.Movie, contentDescription = null) },
-                                            label = { Text("Кино", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
-                                        )
-                                        NavigationBarItem(
-                                            selected = selectedTab == 2,
-                                            onClick = {
-                                                selectedTab = 2
-                                                viewModel.refreshSharedFiles()
-                                            },
-                                            colors = navColors,
-                                            icon = {
-                                                BadgedBox(
-                                                    badge = {
-                                                        if (state.sharedFiles.isNotEmpty()) {
-                                                            Badge(containerColor = CinemaPalette.AccentBlue) {
-                                                                Text("${state.sharedFiles.size}")
-                                                            }
+                                NavigationBar(
+                                    containerColor = colorScheme.surfaceContainer,
+                                    tonalElevation = 0.dp
+                                ) {
+                                    NavigationBarItem(
+                                        selected = selectedTab == 0,
+                                        onClick = { selectedTab = 0 },
+                                        colors = navColors,
+                                        icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                                        label = { Text("Загрузки", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 1,
+                                        onClick = { selectedTab = 1 },
+                                        colors = navColors,
+                                        icon = { Icon(Icons.Rounded.Movie, contentDescription = null) },
+                                        label = { Text("Каталог", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 2,
+                                        onClick = {
+                                            selectedTab = 2
+                                            viewModel.refreshSharedFiles()
+                                        },
+                                        colors = navColors,
+                                        icon = {
+                                            BadgedBox(
+                                                badge = {
+                                                    if (state.sharedFiles.isNotEmpty()) {
+                                                        Badge(
+                                                            containerColor = colorScheme.primary,
+                                                            contentColor = colorScheme.onPrimary
+                                                        ) {
+                                                            Text("${state.sharedFiles.size}")
                                                         }
                                                     }
-                                                ) {
-                                                    Icon(Icons.Rounded.Folder, contentDescription = null)
                                                 }
-                                            },
-                                            label = { Text("Файлы", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
-                                        )
-                                        NavigationBarItem(
-                                            selected = selectedTab == 3,
-                                            onClick = { selectedTab = 3 },
-                                            colors = navColors,
-                                            icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
-                                            label = { Text("Сервер", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
-                                        )
-                                    }
+                                            ) {
+                                                Icon(Icons.Rounded.Folder, contentDescription = null)
+                                            }
+                                        },
+                                        label = { Text("Файлы", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 3,
+                                        onClick = { selectedTab = 3 },
+                                        colors = navColors,
+                                        icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                                        label = { Text("Сервер", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                                    )
                                 }
                             }
                         ) { innerPadding ->
